@@ -39,7 +39,7 @@ import java.nio.ByteBuffer
  * it — [YoutubeSplit.cut], [YoutubeSplit.publish] — is production code.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(shadows = [WebmFileExtractorShadow::class])
+@Config(sdk = [35], application = android.app.Application::class, shadows = [WebmFileExtractorShadow::class])
 class YoutubeSaveReproductionTest {
 
     private fun fixtureFile(): File {
