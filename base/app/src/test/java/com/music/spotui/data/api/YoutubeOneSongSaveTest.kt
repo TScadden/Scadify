@@ -29,7 +29,7 @@ class YoutubeCutClockTest {
 
     @Test
     fun aNegativeFirstFrameIsThePreSkipNotTheEnd() {
-        val clock = CutClock(200_000_000L)
+        val clock = YoutubeSplit.CutClock(200_000_000L)
         var previous = -1L
         var first = -1L
         var last = -1L
@@ -48,7 +48,7 @@ class YoutubeCutClockTest {
 
     @Test
     fun aFrameAtTheEndStopsTheCut() {
-        val clock = CutClock(100_000L)
+        val clock = YoutubeSplit.CutClock(100_000L)
         assertEquals(0L, clock.offer(-6_500L))
         assertEquals(26_500L, clock.offer(20_000L))
         assertEquals(null, clock.offer(100_000L))
