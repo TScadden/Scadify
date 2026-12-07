@@ -79,6 +79,15 @@ class YoutubeReadout(val videoId: String) {
      */
     var converterHistory: String = ""
 
+    /**
+     * How the save ended, in one line (v48): how many songs became real
+     * catalog songs, how many landed as files from the video, and — for any
+     * that did not land — the title and the plain reason. Empty while the
+     * import has not reached the save; the line the next silent loss gets
+     * diagnosed from instead of guessed at.
+     */
+    var saveOutcome: String = ""
+
     fun text(): String = buildString {
         appendLine("YOUTUBE READ")
         appendLine("video: $videoId")
@@ -97,6 +106,7 @@ class YoutubeReadout(val videoId: String) {
         if (mode.isNotBlank()) appendLine("mode: $mode (decided by: $modeSignal)")
         appendLine("audio leg: ${audioLeg.ifBlank { "none" }}")
         if (converterHistory.isNotBlank()) appendLine("converter: $converterHistory")
+        if (saveOutcome.isNotBlank()) appendLine("save: $saveOutcome")
     }.trimEnd()
 }
 
@@ -795,6 +805,8 @@ sealed interface YoutubeImportState {
         val missedTitles: List<String>,
         val foundReal: Int = 0,
         val savedLocal: Int = 0,
+        /** Songs that WERE cut but whose save was refused (v48) — named apart from the uncut, with the reason in the readout. */
+        val unsavedTitles: List<String> = emptyList(),
     ) : YoutubeImportState
 
     data class Failed(val failure: YoutubeFailure) : YoutubeImportState
@@ -820,6 +832,14 @@ sealed interface YoutubeFailure {
 
     /** The tracklist and audio were fine, but not one song could be cut from the audio. */
     data object NothingCut : YoutubeFailure
+
+    /**
+     * Songs were cut from the audio, but saving them on this phone was
+     * refused (v48); [detail] is the refusal in plain words. Before v48
+     * this wore [NothingCut]'s message, so a save failure read as a cut
+     * failure and the real step never got looked at.
+     */
+    data class SaveFailed(val detail: String) : YoutubeFailure
 
     /** The user stopped it before any song was cut; nothing was kept. */
     data object Cancelled : YoutubeFailure
@@ -1022,6 +1042,22 @@ class YoutubeImportSession(
     internal var chaptersReader: suspend (String, YoutubeReadout) -> List<YtRawChapter> =
         { id, ro -> YoutubeWatchPage.fetchChapters(id, ro) }
 
+    /** The catalog lookup the match runs (a test can stand in for the live chain). */
+    internal var completer: suspend (List<com.music.spotui.data.local.ImportedSong>) -> List<com.music.spotui.data.local.ImportedSong> =
+        { songs -> CatalogCompletion.completeFromCatalog(songs) }
+
+    /** The playlist row a matched song becomes (a test can stand in for the graph). */
+    internal var catalogRow: (com.music.spotui.data.local.ImportedSong) -> com.music.spotui.data.local.LocalTrack =
+        { match ->
+            com.music.spotui.extensions.ExtensionAudio.localTrack(
+                com.music.spotui.di.Graph.api.importedSongOf(match),
+            )
+        }
+
+    /** The publish of one cut song (a test can stand in for MediaStore). */
+    internal var publishOne: (File, YtSegment, String, Int, String) -> YoutubeSplit.PublishOutcome =
+        { file, seg, album, trackNo, mime -> YoutubeSplit.publish(context, file, seg, album, trackNo, mime) }
+
     /** The audio hunt, built per run (a test can stand in for it). */
     internal var huntFactory: (File) -> YoutubeAudioHunt = { dir ->
         YoutubeAudioHunt(
@@ -1149,7 +1185,21 @@ class YoutubeImportSession(
             if (cancelled.get()) break
             state.value = YoutubeImportState.Cutting(cuts.size + missed.size, songSegments.size, seg.title)
             val cutFile = File(dir, "$videoId-${i + 1}.$sourceExt")
-            val ok = withContext(Dispatchers.IO) { YoutubeSplit.cut(sourceFile, seg, sourceMime, cutFile) }
+            // A lone segment starting at zero spans the acquired file by
+            // construction — the whole-video save. The file IS the song, so
+            // it is taken as it stands instead of being remuxed through the
+            // cutter: one less place for a container quirk to lose it (v48).
+            val spansWholeSource = songSegments.size == 1 && seg.startMs <= 0
+            val ok = withContext(Dispatchers.IO) {
+                if (spansWholeSource) {
+                    runCatching {
+                        sourceFile.copyTo(cutFile, overwrite = true)
+                        cutFile.length() > 0
+                    }.getOrDefault(false)
+                } else {
+                    YoutubeSplit.cut(sourceFile, seg, sourceMime, cutFile)
+                }
+            }
             if (ok) cuts[i] = cutFile else {
                 cutFile.delete()
                 missed += seg.title
@@ -1179,7 +1229,7 @@ class YoutubeImportSession(
                 )
             }
             val probeByIndex = cuts.keys.zip(probes).toMap()
-            val completed = runCatching { CatalogCompletion.completeFromCatalog(probes) }.getOrDefault(probes)
+            val completed = runCatching { completer(probes) }.getOrDefault(probes)
             cuts.keys.zip(completed).forEach { (i, song) ->
                 if (isCatalogMatch(probeByIndex.getValue(i), song)) completedByIndex[i] = song
             }
@@ -1187,35 +1237,61 @@ class YoutubeImportSession(
         // Assembly, in video order: catalog rows for the matched, published
         // cuts for the rest — one local playlist holding both kinds, the same
         // mixture a DJ Mix list (catalog rows) and a folder list (files)
-        // already are separately.
+        // already are separately. Every song's save outcome is accounted as
+        // it lands (v48): a matched row that cannot be built falls back to
+        // publishing its cut (the audio is right there), and a refused
+        // publish is recorded with its reason instead of being counted as
+        // a song that "couldn't be cut".
         val rows = ArrayList<com.music.spotui.data.local.LocalTrack>()
         var foundReal = 0
         var savedLocal = 0
+        val unsaved = ArrayList<String>()
+        val unsavedReasons = LinkedHashMap<String, String>()
         for ((i, cutFile) in cuts) {
             if (cancelled.get()) break
             val seg = songSegments[i]
             val match = completedByIndex[i]
-            if (match != null) {
-                rows += com.music.spotui.extensions.ExtensionAudio.localTrack(
-                    com.music.spotui.di.Graph.api.importedSongOf(match),
-                )
+            val row = match?.let { runCatching { catalogRow(it) }.getOrNull() }
+            if (row != null) {
+                rows += row
                 foundReal++
                 cutFile.delete()
             } else {
-                val track = withContext(Dispatchers.IO) {
-                    YoutubeSplit.publish(context, cutFile, seg, album, i + 1, sourceMime)
+                val outcome = withContext(Dispatchers.IO) {
+                    publishOne(cutFile, seg, album, i + 1, sourceMime)
                 }
                 cutFile.delete()
-                if (track != null) {
-                    rows += track
-                    savedLocal++
-                } else missed += seg.title
+                when (outcome) {
+                    is YoutubeSplit.PublishOutcome.Saved -> {
+                        rows += outcome.track
+                        savedLocal++
+                    }
+                    is YoutubeSplit.PublishOutcome.Refused -> {
+                        unsaved += seg.title
+                        unsavedReasons[seg.title] = outcome.reason
+                    }
+                }
             }
         }
         cuts.values.forEach { it.delete() } // any cut a cancel left unprocessed
+        readout.saveOutcome = buildString {
+            append("$foundReal saved as real songs, $savedLocal saved as files from the video")
+            if (missed.isNotEmpty()) append("; ${missed.size} couldn't be cut")
+            if (unsaved.isNotEmpty()) {
+                append("; ${unsaved.size} couldn't be saved: ")
+                append(unsaved.joinToString("; ") { "$it (${unsavedReasons[it]})" })
+            }
+        }
         if (rows.isEmpty()) {
             state.value = YoutubeImportState.Failed(
-                if (cancelled.get()) YoutubeFailure.Cancelled else YoutubeFailure.NothingCut,
+                when {
+                    cancelled.get() -> YoutubeFailure.Cancelled
+                    // Songs were cut but every save was refused: that is a
+                    // SAVE failure, and it is named as one (v48).
+                    unsaved.isNotEmpty() ->
+                        YoutubeFailure.SaveFailed(unsavedReasons.values.first())
+                    else -> YoutubeFailure.NothingCut
+                },
             )
             return
         }
@@ -1228,7 +1304,7 @@ class YoutubeImportSession(
         com.music.spotui.data.local.LocalMusic.invalidate()
         state.value = YoutubeImportState.Done(
             playlist.id, name, added.added, songSegments.size, missed,
-            foundReal = foundReal, savedLocal = savedLocal,
+            foundReal = foundReal, savedLocal = savedLocal, unsavedTitles = unsaved,
         )
     }
 }

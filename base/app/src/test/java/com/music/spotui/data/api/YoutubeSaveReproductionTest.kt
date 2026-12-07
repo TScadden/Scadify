@@ -93,14 +93,27 @@ class YoutubeSaveReproductionTest {
     @Test
     fun publishingAWebmSongLandsItInTheMusicLibrary() {
         val context = RuntimeEnvironment.getApplication()
+        // Robolectric ships no media provider; register a file-backed one so
+        // the production publish runs its real insert/stream/update calls.
+        val provider = FakeMediaStoreProvider()
+        val info = android.content.pm.ProviderInfo().apply {
+            authority = "media"
+            packageName = context.packageName
+            name = FakeMediaStoreProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+        }
+        provider.attachInfo(context, info)
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("media", provider)
         LocalMetadata.init(context)
-        val track = YoutubeSplit.publish(
+        val outcome = YoutubeSplit.publish(
             context, fixtureFile(), wholeSegment(),
             "Frank Ocean - American Wedding (Lyrics)", 1, "audio/webm",
         )
-        assertNotNull("publish saved nothing", track)
-        assertEquals("Frank Ocean - American Wedding (Lyrics)", track!!.title)
-        assertEquals("Lyrica Drift", track.artist)
+        val saved = outcome as? YoutubeSplit.PublishOutcome.Saved
+        assertNotNull("publish saved nothing: $outcome", saved)
+        assertEquals("Frank Ocean - American Wedding (Lyrics)", saved!!.track.title)
+        assertEquals("Lyrica Drift", saved.track.artist)
     }
 }
 
@@ -160,7 +173,11 @@ class WebmFileExtractorShadow {
         val p = parsed ?: return -1
         if (selected < 0 || cursor >= p.sizes.size) return -1
         val size = p.sizes[cursor]
+        // The real extractor writes each sample at the caller's offset, not
+        // wherever a reused buffer's position happens to sit.
+        buffer.position(offset)
         buffer.put(p.bytes, p.offsets[cursor], size)
+        buffer.position(offset)
         return size
     }
 
@@ -289,4 +306,43 @@ class WebmFileExtractorShadow {
             i = bodyEnd
         }
     }
+}
+
+/**
+ * A minimal file-backed stand-in for the media provider, so the production
+ * publish's real ContentResolver calls (insert, openOutputStream, update)
+ * have somewhere real to land under Robolectric, which ships no provider
+ * for the "media" authority.
+ */
+class FakeMediaStoreProvider : android.content.ContentProvider() {
+    private val files = mutableMapOf<String, File>()
+    private var nextId = 1000L
+
+    override fun onCreate(): Boolean = true
+
+    override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri {
+        val id = nextId++
+        val out = android.net.Uri.parse("content://media/external_primary/audio/media/$id")
+        files[out.toString()] = File.createTempFile("fake-media-$id", ".bin")
+        return out
+    }
+
+    override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor {
+        val file = files[uri.toString()] ?: throw java.io.FileNotFoundException(uri.toString())
+        return android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_WRITE)
+    }
+
+    override fun update(
+        uri: android.net.Uri, values: android.content.ContentValues?,
+        selection: String?, selectionArgs: Array<String>?,
+    ): Int = 1
+
+    override fun delete(uri: android.net.Uri, selection: String?, selectionArgs: Array<String>?): Int = 1
+
+    override fun query(
+        uri: android.net.Uri, projection: Array<String>?, selection: String?,
+        selectionArgs: Array<String>?, sortOrder: String?,
+    ): android.database.Cursor? = null
+
+    override fun getType(uri: android.net.Uri): String? = null
 }
