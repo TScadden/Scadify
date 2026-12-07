@@ -158,7 +158,10 @@ fun parseOgg(bytes: ByteArray): ParsedOgg {
         var granule = 0L
         for (i in 0 until 8) granule = granule or ((bytes[pos + 6 + i].toLong() and 0xFF) shl (8 * i))
         var seq = 0
-        for (i in 0 until 4) seq = seq or ((bytes[pos + 14 + i].toInt() and 0xFF) shl (8 * i))
+        // The sequence number sits at offset 18 (after the 8-byte granule
+        // and the 4-byte serial at 14); the first cut of this parser read
+        // the serial and reported it as the sequence.
+        for (i in 0 until 4) seq = seq or ((bytes[pos + 18 + i].toInt() and 0xFF) shl (8 * i))
         val segCount = bytes[pos + 26].toInt() and 0xFF
         val segTable = IntArray(segCount) { bytes[pos + 27 + it].toInt() and 0xFF }
         val payloadSize = segTable.sum()
