@@ -653,9 +653,32 @@ private fun YoutubeImportDialog(
                             color = AppMuted, fontSize = 13.sp,
                             modifier = Modifier.padding(top = 6.dp),
                         )
+                        // A one-song save says plainly which way the song
+                        // landed (v48): the real catalog song, or the file
+                        // cut from the video on this phone.
+                        if (s.total == 1 && s.made == 1) {
+                            Text(
+                                stringResource(
+                                    if (s.foundReal == 1) {
+                                        R.string.youtube_import_one_saved_real
+                                    } else {
+                                        R.string.youtube_import_one_saved_file
+                                    },
+                                ),
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
                         if (s.missedTitles.isNotEmpty()) {
                             Text(
                                 stringResource(R.string.youtube_import_missed, s.missedTitles.joinToString(", ")),
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        if (s.unsavedTitles.isNotEmpty()) {
+                            Text(
+                                stringResource(R.string.youtube_import_unsaved, s.unsavedTitles.joinToString(", ")),
                                 color = AppMuted, fontSize = 13.sp,
                                 modifier = Modifier.padding(top = 6.dp),
                             )
@@ -773,6 +796,8 @@ private fun youtubeFailureText(failure: com.music.spotui.data.api.YoutubeFailure
             stringResource(R.string.youtube_import_download_failed)
         com.music.spotui.data.api.YoutubeFailure.NothingCut ->
             stringResource(R.string.youtube_import_nothing_cut)
+        is com.music.spotui.data.api.YoutubeFailure.SaveFailed ->
+            stringResource(R.string.youtube_import_save_failed, failure.detail)
         com.music.spotui.data.api.YoutubeFailure.Cancelled ->
             stringResource(R.string.youtube_import_cancelled)
     }

@@ -49,10 +49,49 @@ object YoutubeSplit {
     }
 
     /**
+     * Where one sample lands in a cut, decided from its presentation time:
+     * the rebased timestamp to write it at, or null when the copy is over.
+     *
+     * The one rule that matters, learned the hard way (v48): a NEGATIVE
+     * sample time is not the end of the stream. An Opus track in a WebM —
+     * the converter's usual output — carries a CodecDelay (YouTube's files:
+     * 6.5 ms of pre-skip), and presentation time is encoded time minus that
+     * delay, so the track's first frame presents at −6,500 µs. Before v48
+     * the copy loop read any negative time as "no sample" and stopped
+     * before writing a single frame: every WebM cut came out empty, and a
+     * one-song import whose audio the converter had fetched and served
+     * ended with no song and a message blaming the cut. Here the negative
+     * frame is simply the stream's start: it is written, and the rebase
+     * (every sample minus the first sample's time) puts it at zero.
+     *
+     * The copy ends only at the segment's end or when the extractor runs
+     * out of samples. Written times are clamped non-decreasing — the muxer
+     * requires it — so a repeated or out-of-order stamp can never reach it.
+     */
+    internal class CutClock(private val endUs: Long) {
+        private var started = false
+        private var firstPtsUs = 0L
+        private var lastOutUs = 0L
+
+        /** The timestamp to write a sample presenting at [ptsUs] at, or null when the cut is over. */
+        fun offer(ptsUs: Long): Long? {
+            if (ptsUs >= endUs) return null
+            if (!started) {
+                started = true
+                firstPtsUs = ptsUs
+            }
+            val out = maxOf(lastOutUs, ptsUs - firstPtsUs)
+            lastOutUs = out
+            return out
+        }
+    }
+
+    /**
      * Cuts [segment]'s span out of [source] into [dest] by copying samples,
      * starting at the sync sample at or before the segment's start (for AAC a
      * frame, a few tens of milliseconds at most) and stopping at its end.
-     * Timestamps are rebased to zero. True when a non-empty file came out.
+     * Timestamps are rebased to zero (see [CutClock]). True when a non-empty
+     * file came out.
      */
     fun cut(source: File, segment: YtSegment, mimeType: String, dest: File): Boolean {
         val format = muxerFormatFor(mimeType) ?: return false
@@ -79,17 +118,15 @@ object YoutubeSplit {
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             val buffer = ByteBuffer.allocate(512 * 1024)
             val info = MediaCodec.BufferInfo()
-            var firstPts = -1L
+            val clock = CutClock(endUs)
             var wrote = false
             while (true) {
                 val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
-                val pts = extractor.sampleTime
-                if (pts < 0 || pts >= endUs) break
-                if (firstPts < 0) firstPts = pts
+                val outPts = clock.offer(extractor.sampleTime) ?: break
                 info.offset = 0
                 info.size = size
-                info.presentationTimeUs = pts - firstPts
+                info.presentationTimeUs = outPts
                 info.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
                     MediaCodec.BUFFER_FLAG_KEY_FRAME
                 } else 0
@@ -108,11 +145,20 @@ object YoutubeSplit {
         }
     }
 
+    /** How one publish went: the saved row, or the refusal in plain words. */
+    sealed interface PublishOutcome {
+        data class Saved(val track: LocalTrack) : PublishOutcome
+        data class Refused(val reason: String) : PublishOutcome
+    }
+
     /**
      * Lands one cut song in MediaStore under Music/Scadify/ — a pending row,
      * the bytes streamed in, then published — with its names as the row's
      * metadata and the app's own override agreeing ([LocalMetadata], as the
-     * share import does). Null when the write fails; the row goes with it.
+     * share import does). A refusal says why, in plain words: before v48 a
+     * failed publish came back as a bare null and the import counted the
+     * song as "couldn't be cut", so a save failure wore the cut's name and
+     * no one could tell the two apart.
      */
     fun publish(
         context: Context,
@@ -121,8 +167,10 @@ object YoutubeSplit {
         album: String,
         trackNo: Int,
         mimeType: String,
-    ): LocalTrack? {
-        if (!file.exists() || file.length() == 0L) return null
+    ): PublishOutcome {
+        if (!file.exists() || file.length() == 0L) {
+            return PublishOutcome.Refused("the cut file came out empty")
+        }
         val resolver = context.contentResolver
         val mediaMime = when {
             mimeType.startsWith("audio/mp4") -> "audio/mp4"
@@ -142,20 +190,22 @@ object YoutubeSplit {
         }
         val uri = runCatching {
             resolver.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL), values)
-        }.getOrNull() ?: return null
+        }.getOrNull() ?: return PublishOutcome.Refused("the phone's music library wouldn't take the song")
         val ok = runCatching {
             resolver.openOutputStream(uri, "w")!!.use { out -> file.inputStream().buffered().use { it.copyTo(out) } }
             resolver.update(uri, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }, null, null)
         }.isSuccess
         if (!ok) {
             runCatching { resolver.delete(uri, null, null) }
-            return null
+            return PublishOutcome.Refused("the song's file couldn't be finished writing")
         }
         if (segment.title.isNotBlank()) LocalMetadata.edit(uri.toString(), segment.title, segment.artist, album)
-        return LocalTrack(
-            id = runCatching { ContentUris.parseId(uri) }.getOrDefault(0L),
-            uri = uri, title = segment.title, artist = segment.artist, album = album,
-            durationMs = segment.durationMs, artUri = albumArtUri(context, uri), folder = ShareImport.RECEIVE_PATH,
+        return PublishOutcome.Saved(
+            LocalTrack(
+                id = runCatching { ContentUris.parseId(uri) }.getOrDefault(0L),
+                uri = uri, title = segment.title, artist = segment.artist, album = album,
+                durationMs = segment.durationMs, artUri = albumArtUri(context, uri), folder = ShareImport.RECEIVE_PATH,
+            ),
         )
     }
 
