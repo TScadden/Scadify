@@ -531,6 +531,11 @@ class YoutubeConverterFlowTest {
                 )
             }
             session.chaptersReader = { _, _ -> emptyList() }
+            // The catalog is not what these tests test, and the real one reads
+            // the account chain, whose preferences are backed by the app graph
+            // this sandbox never initializes (v48: sessions now travel past
+            // the cut to the match step, so the stand-in matters).
+            session.completer = { songs -> songs }
             val scope = CoroutineScope(Dispatchers.Default)
             session.start(scope)
             // No tracklist, no Music category stated: neither. The import
@@ -540,9 +545,9 @@ class YoutubeConverterFlowTest {
             assertTrue(server.requests.isEmpty())
             assertFalse(session.converterFellBack.value)
             // The override tap: the whole-video save proceeds, and the
-            // converter is asked exactly once. (The save itself — cutting
-            // and publishing — is device work; under Robolectric the cut
-            // cannot run, so the import ends at NothingCut, past the hunt.)
+            // converter is asked exactly once. (The save's publish step is
+            // device work — Robolectric has no media provider — so the
+            // import ends Failed, past the hunt.)
             session.saveAsOneSongAnyway()
             val end = awaitState(session) { it is YoutubeImportState.Failed }
             assertTrue("expected the import to run its course, was $end", end is YoutubeImportState.Failed)
@@ -579,6 +584,11 @@ class YoutubeConverterFlowTest {
                 )
             }
             session.chaptersReader = { _, _ -> emptyList() }
+            // The catalog is not what these tests test, and the real one reads
+            // the account chain, whose preferences are backed by the app graph
+            // this sandbox never initializes (v48: sessions now travel past
+            // the cut to the match step, so the stand-in matters).
+            session.completer = { songs -> songs }
             val scope = CoroutineScope(Dispatchers.Default)
             session.start(scope)
             val end = awaitState(session) { it is YoutubeImportState.Failed }
@@ -616,6 +626,11 @@ class YoutubeConverterFlowTest {
                 )
             }
             session.chaptersReader = { _, _ -> emptyList() }
+            // The catalog is not what these tests test, and the real one reads
+            // the account chain, whose preferences are backed by the app graph
+            // this sandbox never initializes (v48: sessions now travel past
+            // the cut to the match step, so the stand-in matters).
+            session.completer = { songs -> songs }
             val scope = CoroutineScope(Dispatchers.Default)
             session.start(scope)
             // No tracklist, no category stated, no "Artist - Title" shape:
@@ -635,8 +650,9 @@ class YoutubeConverterFlowTest {
             )
             // The override tap: the hunt runs built-in (the ladder's offer,
             // really downloaded), and the import runs its course — under
-            // Robolectric the cut cannot run, so it ends at NothingCut,
-            // past the hunt, with the mode the tap decided in the readout.
+            // Robolectric the save's publish step cannot run (no media
+            // provider), so it ends Failed, past the hunt, with the mode
+            // the tap decided in the readout.
             session.saveAsOneSongAnyway()
             val end = awaitState(session) { it is YoutubeImportState.Failed }
             assertTrue("expected the import to run its course, was $end", end is YoutubeImportState.Failed)
@@ -666,6 +682,11 @@ class YoutubeConverterFlowTest {
                 )
             }
             session.chaptersReader = { _, _ -> emptyList() }
+            // The catalog is not what these tests test, and the real one reads
+            // the account chain, whose preferences are backed by the app graph
+            // this sandbox never initializes (v48: sessions now travel past
+            // the cut to the match step, so the stand-in matters).
+            session.completer = { songs -> songs }
             val scope = CoroutineScope(Dispatchers.Default)
             session.start(scope)
             // No tap, no question: the facts resolve it to one song and the
