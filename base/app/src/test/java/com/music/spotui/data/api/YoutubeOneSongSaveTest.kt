@@ -107,7 +107,7 @@ class YoutubeOneSongSaveTest {
     }
 
     private fun withConverterServer(context: Context, block: () -> Unit) {
-        val server = YoutubeConverterTestFixtures.server(fixtureBytes())
+        val server = YoutubeConverterTestFixtures.serverWebm(fixtureBytes())
         try {
             YoutubeConverterPref.setBase(context, server.base)
             YoutubeConverterPref.setKey(context, "secret")

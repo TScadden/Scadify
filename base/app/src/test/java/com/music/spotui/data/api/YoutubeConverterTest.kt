@@ -779,13 +779,23 @@ internal object YoutubeConverterTestFixtures {
     private fun json(text: String) = Triple(200, "application/json", text.toByteArray(Charsets.UTF_8))
 
     /** One job that completes at the first poll, then serves [audio]; /ladder serves [audio] too. */
-    fun server(audio: ByteArray): Server {
+    fun server(audio: ByteArray): Server = serverTyped(audio, "audio/mp4")
+
+    /**
+     * [server] with the file served as WebM — the type the real converter's
+     * yt-dlp file carries. The plain [server] types everything audio/mp4
+     * whatever the bytes are, which once let a session test believe a WebM
+     * was an m4a and publish it as one (v49).
+     */
+    fun serverWebm(audio: ByteArray): Server = serverTyped(audio, "audio/webm")
+
+    private fun serverTyped(audio: ByteArray, audioType: String): Server {
         return start { req ->
             when {
                 req.method == "POST" && req.path == "/convert" -> json("""{"job":"job-1"}""")
                 req.method == "GET" && req.path == "/status/job-1" -> json("""{"state":"done","detail":""}""")
-                req.method == "GET" && req.path == "/file/job-1" -> Triple(200, "audio/mp4", audio)
-                req.method == "GET" && req.path == "/ladder" -> Triple(200, "audio/mp4", audio)
+                req.method == "GET" && req.path == "/file/job-1" -> Triple(200, audioType, audio)
+                req.method == "GET" && req.path == "/ladder" -> Triple(200, audioType, audio)
                 else -> Triple(404, "text/plain", "not found".toByteArray(Charsets.UTF_8))
             }
         }

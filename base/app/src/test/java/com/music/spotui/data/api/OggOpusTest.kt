@@ -52,7 +52,12 @@ class OggOpusTest {
         )
         val done = outcome as? OggOpus.Remux.Done
         assertTrue("the remux refused the converter's file: $outcome", done != null)
-        assertEquals(9_979, done!!.packets)
+        // 9,980 packets, counted by an independent EBML parse of the
+        // fixture. The platform extractor's read of the same file reports
+        // 9,979 — it never surfaces the final 3-byte end-of-stream packet —
+        // which is why the first version of this test, built on that count,
+        // failed against a correct remux.
+        assertEquals(9_980, done!!.packets)
 
         val ogg = parseOgg(dest.readBytes())
         assertTrue("every page's CRC validates", ogg.pages.all { it.crcOk })
@@ -76,8 +81,8 @@ class OggOpusTest {
         // The audio: every frame of the WebM, byte for byte in total, and
         // the granule span matches the song's length plus the pre-skip.
         val audio = ogg.packets.drop(2)
-        assertEquals(9_979, audio.size)
-        assertEquals(3_292_886, audio.sumOf { it.size })
+        assertEquals(9_980, audio.size)
+        assertEquals(3_292_889, audio.sumOf { it.size })
         val expectedGranule = 312L + audio.sumOf { OggOpus.opusPacketSamples(it).toLong() }
         assertEquals(expectedGranule, ogg.packetGranules.last())
         assertTrue(
