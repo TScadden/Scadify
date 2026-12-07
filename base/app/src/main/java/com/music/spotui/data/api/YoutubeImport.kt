@@ -1247,6 +1247,7 @@ class YoutubeImportSession(
         var savedLocal = 0
         val unsaved = ArrayList<String>()
         val unsavedReasons = LinkedHashMap<String, String>()
+        val unsavedDetails = LinkedHashMap<String, String>()
         for ((i, cutFile) in cuts) {
             if (cancelled.get()) break
             val seg = songSegments[i]
@@ -1269,6 +1270,7 @@ class YoutubeImportSession(
                     is YoutubeSplit.PublishOutcome.Refused -> {
                         unsaved += seg.title
                         unsavedReasons[seg.title] = outcome.reason
+                        if (outcome.detail.isNotBlank()) unsavedDetails[seg.title] = outcome.detail
                     }
                 }
             }
@@ -1279,7 +1281,15 @@ class YoutubeImportSession(
             if (missed.isNotEmpty()) append("; ${missed.size} couldn't be cut")
             if (unsaved.isNotEmpty()) {
                 append("; ${unsaved.size} couldn't be saved: ")
-                append(unsaved.joinToString("; ") { "$it (${unsavedReasons[it]})" })
+                append(
+                    unsaved.joinToString("; ") { title ->
+                        val plain = "$title (${unsavedReasons[title]})"
+                        // The raw diagnostic rides beneath the plain reason
+                        // (v49): the next refusal convicts itself from this
+                        // line alone, instead of needing a new round-trip.
+                        unsavedDetails[title]?.let { "$plain [raw: $it]" } ?: plain
+                    },
+                )
             }
         }
         if (rows.isEmpty()) {

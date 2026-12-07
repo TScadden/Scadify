@@ -129,6 +129,15 @@ class YoutubeSaveReproductionTest {
         val bytes = stored.file.readBytes()
         assertTrue("the stored file is an Ogg stream", bytes.copyOfRange(0, 4).contentEquals("OggS".toByteArray()))
         assertTrue("the stored file carries the Opus head", String(bytes, Charsets.ISO_8859_1).contains("OpusHead"))
+        // And it is a COMPLETE stream: every page checksummed, the two
+        // header packets, then all 9,979 frames of the converter's file,
+        // tagged in the file itself.
+        val ogg = parseOgg(bytes)
+        assertTrue("every page's CRC validates", ogg.pages.all { it.crcOk })
+        assertEquals(9_979 + 2, ogg.packets.size)
+        val tags = String(ogg.packets[1], Charsets.UTF_8)
+        assertTrue(tags.contains("TITLE=Frank Ocean - American Wedding (Lyrics)"))
+        assertTrue(tags.contains("ARTIST=Lyrica Drift"))
     }
 
     @Test

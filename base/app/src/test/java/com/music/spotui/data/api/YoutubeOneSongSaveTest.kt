@@ -3,6 +3,7 @@ package com.music.spotui.data.api
 import android.content.Context
 import android.net.Uri
 import com.music.spotui.data.local.ImportedPlaylists
+import com.music.spotui.data.local.LocalMetadata
 import com.music.spotui.data.local.LocalPlaylists
 import com.music.spotui.data.local.LocalTrack
 import com.music.spotui.data.preferences.YoutubeConverterPref
@@ -193,7 +194,10 @@ class YoutubeOneSongSaveTest {
             val session = oneSongSession(context)
             session.completer = { songs -> songs }
             session.publishOne = { _, _, _, _, _ ->
-                YoutubeSplit.PublishOutcome.Refused("the phone's music library wouldn't take the song")
+                YoutubeSplit.PublishOutcome.Refused(
+                    "the phone's music library wouldn't take the song",
+                    "insert threw java.lang.IllegalArgumentException: Unsupported MIME type audio/webm",
+                )
             }
             val scope = CoroutineScope(Dispatchers.Default)
             session.start(scope)
@@ -205,11 +209,71 @@ class YoutubeOneSongSaveTest {
             assertTrue(
                 (failure as YoutubeFailure.SaveFailed).detail.contains("music library wouldn't take the song"),
             )
+            // The person gets the plain words; the raw diagnostic is for
+            // the readout, not the failure screen (v49).
+            assertFalse(
+                "the failure screen stays plain",
+                (failure as YoutubeFailure.SaveFailed).detail.contains("IllegalArgumentException"),
+            )
             assertFalse("the failure must not wear the cut's name", failure is YoutubeFailure.NothingCut)
             assertTrue(
                 "readout: ${session.readout.text()}",
                 session.readout.text().contains("save:") &&
                     session.readout.text().contains("couldn't be saved"),
+            )
+            assertTrue(
+                "the readout carries the raw refusal beneath the plain reason: ${session.readout.text()}",
+                session.readout.text().contains("[raw: insert threw java.lang.IllegalArgumentException: " +
+                    "Unsupported MIME type audio/webm]"),
+            )
+            scope.coroutineContext[Job]?.cancel()
+        }
+    }
+
+    /**
+     * The whole v49 claim, end to end (v49): the converter's real WebM
+     * bytes flow through the production session with the production
+     * publish — nothing stubbed at the save — against the hardened
+     * stand-in provider, and the song lands in the playlist as an
+     * audio/ogg row.
+     */
+    @Test
+    fun aOneSongSaveThroughTheRealPublishLandsInThePlaylist() {
+        val context = RuntimeEnvironment.getApplication()
+        LocalPlaylists.init(context)
+        ImportedPlaylists.init(context)
+        val provider = FakeMediaStoreProvider()
+        val info = android.content.pm.ProviderInfo().apply {
+            authority = "media"
+            packageName = context.packageName
+            name = FakeMediaStoreProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+        }
+        provider.attachInfo(context, info)
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("media", provider)
+        LocalMetadata.init(context)
+        withConverterServer(context) {
+            val session = oneSongSession(context)
+            session.completer = { songs -> songs }
+            // publishOne is NOT stood in for: YoutubeSplit.publish runs.
+            val scope = CoroutineScope(Dispatchers.Default)
+            session.start(scope)
+            val end = awaitState(session) { it is YoutubeImportState.Done || it is YoutubeImportState.Failed }
+            val done = end as? YoutubeImportState.Done
+            assertTrue("expected Done, was $end (${session.readout.text()})", done != null)
+            assertEquals(1, done!!.savedLocal)
+            assertTrue(done.unsavedTitles.isEmpty())
+            val stored = provider.stored.values.single()
+            assertEquals(
+                "audio/ogg",
+                stored.values.getAsString(android.provider.MediaStore.MediaColumns.MIME_TYPE),
+            )
+            assertTrue(
+                "the playlist holds the song",
+                LocalPlaylists.list().any { p ->
+                    p.items.any { it.title == "Frank Ocean - American Wedding (Lyrics)" }
+                },
             )
             scope.coroutineContext[Job]?.cancel()
         }
