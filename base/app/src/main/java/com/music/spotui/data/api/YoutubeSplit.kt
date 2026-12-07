@@ -21,13 +21,19 @@ import java.nio.ByteBuffer
  *
  * What "convert" means here, stated plainly: YouTube serves no MP3, and this
  * phone has no MP3 encoder, so the file that lands is the audio exactly as
- * acquired — AAC in an .m4a for the usual best-audio answer, Opus in a .webm
- * when that is what was offered — sample-copied out of the whole track with
+ * acquired — AAC in an .m4a for the usual best-audio answer, Opus when that is
+ * what was offered — sample-copied out of the whole track with
  * [MediaExtractor]/[MediaMuxer], never decoded and re-encoded, so nothing is
- * lost on the way. The tags (title, artist, album, track number) are written
- * as the file's MediaStore metadata, the same way a shared playlist's songs
- * land ([ShareImport]), and the song is a normal local file everywhere after:
- * Local Files, its album page under the video's title, play counting.
+ * lost on the way. One container changes at the door (v49): an Opus song is
+ * published as an .ogg, its packets re-framed by [OggOpus], because the
+ * phone's music library refuses WebM in the audio collection (the platform
+ * registers WebM only as a video type; the v48 build's songs died at that
+ * insert after cutting cleanly). The tags (title, artist, album, track
+ * number) are written as the file's MediaStore metadata, the same way a
+ * shared playlist's songs land ([ShareImport]) — and, for the Ogg, in the
+ * file's own OpusTags as well — and the song is a normal local file
+ * everywhere after: Local Files, its album page under the video's title,
+ * play counting.
  *
  * The codec work itself is device-bound — there is no extractor or muxer off
  * a phone — and is not claimed as proven by the unit tests; the boundary math
@@ -145,10 +151,17 @@ object YoutubeSplit {
         }
     }
 
-    /** How one publish went: the saved row, or the refusal in plain words. */
+    /**
+     * How one publish went: the saved row, or the refusal — in plain words
+     * for the person, and with the raw diagnostic ([PublishOutcome.Refused.detail])
+     * recorded beneath it for whoever reads the import's Read details sheet.
+     * The v48 attempt's readout could not convict its own refusal because
+     * only the plain words were kept; from v49 the raw fact (the exception
+     * the provider threw, or that the insert returned null) travels with it.
+     */
     sealed interface PublishOutcome {
         data class Saved(val track: LocalTrack) : PublishOutcome
-        data class Refused(val reason: String) : PublishOutcome
+        data class Refused(val reason: String, val detail: String = "") : PublishOutcome
     }
 
     /**
@@ -159,6 +172,13 @@ object YoutubeSplit {
      * failed publish came back as a bare null and the import counted the
      * song as "couldn't be cut", so a save failure wore the cut's name and
      * no one could tell the two apart.
+     *
+     * A WebM song is re-framed as an Ogg before the insert (v49, [OggOpus]):
+     * the library's insert validation refuses "audio/webm" in the audio
+     * collection, so the WebM form never reaches the provider. If the
+     * remux itself refuses (a WebM whose audio is not Opus), the insert is
+     * still attempted in the source's form — some libraries take it — and
+     * the remux's reason rides along in the refusal's detail either way.
      */
     fun publish(
         context: Context,
@@ -169,44 +189,98 @@ object YoutubeSplit {
         mimeType: String,
     ): PublishOutcome {
         if (!file.exists() || file.length() == 0L) {
-            return PublishOutcome.Refused("the cut file came out empty")
+            return PublishOutcome.Refused(
+                "the cut file came out empty",
+                "the cut file is missing or holds no bytes",
+            )
         }
         val resolver = context.contentResolver
-        val mediaMime = when {
+        var insertFile = file
+        var mediaMime = when {
             mimeType.startsWith("audio/mp4") -> "audio/mp4"
             mimeType.startsWith("audio/webm") -> "audio/webm"
             else -> mimeType
         }
-        val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, YoutubeNames.segmentFileName(trackNo - 1, segment.title, extForMime(mimeType)))
-            put(MediaStore.Audio.Media.MIME_TYPE, mediaMime)
-            put(MediaStore.Audio.Media.RELATIVE_PATH, ShareImport.RECEIVE_PATH)
-            put(MediaStore.Audio.Media.TITLE, segment.title)
-            put(MediaStore.Audio.Media.ARTIST, segment.artist)
-            put(MediaStore.Audio.Media.ALBUM, album)
-            put(MediaStore.Audio.Media.TRACK, trackNo)
-            if (segment.durationMs > 0) put(MediaStore.Audio.Media.DURATION, segment.durationMs)
-            put(MediaStore.Audio.Media.IS_PENDING, 1)
+        var insertExt = extForMime(mimeType)
+        var remuxNote = ""
+        var oggFile: File? = null
+        if (mimeType.startsWith("audio/webm")) {
+            val dest = File(context.cacheDir, "scadify-publish-${System.nanoTime()}.ogg")
+            when (val remux = OggOpus.remuxToOgg(file, dest, segment.title, segment.artist, album, trackNo)) {
+                is OggOpus.Remux.Done -> {
+                    oggFile = dest
+                    insertFile = dest
+                    mediaMime = "audio/ogg"
+                    insertExt = "ogg"
+                }
+                is OggOpus.Remux.Refused -> remuxNote = "ogg remux refused: ${remux.why}; "
+            }
         }
-        val uri = runCatching {
-            resolver.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL), values)
-        }.getOrNull() ?: return PublishOutcome.Refused("the phone's music library wouldn't take the song")
-        val ok = runCatching {
-            resolver.openOutputStream(uri, "w")!!.use { out -> file.inputStream().buffered().use { it.copyTo(out) } }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }, null, null)
-        }.isSuccess
-        if (!ok) {
-            runCatching { resolver.delete(uri, null, null) }
-            return PublishOutcome.Refused("the song's file couldn't be finished writing")
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, YoutubeNames.segmentFileName(trackNo - 1, segment.title, insertExt))
+                put(MediaStore.Audio.Media.MIME_TYPE, mediaMime)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, ShareImport.RECEIVE_PATH)
+                put(MediaStore.Audio.Media.TITLE, segment.title)
+                put(MediaStore.Audio.Media.ARTIST, segment.artist)
+                put(MediaStore.Audio.Media.ALBUM, album)
+                put(MediaStore.Audio.Media.TRACK, trackNo)
+                if (segment.durationMs > 0) put(MediaStore.Audio.Media.DURATION, segment.durationMs)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+            var insertThrown: Exception? = null
+            val uri = try {
+                resolver.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL), values)
+            } catch (e: Exception) {
+                insertThrown = e
+                null
+            }
+            if (uri == null) {
+                return PublishOutcome.Refused(
+                    "the phone's music library wouldn't take the song",
+                    remuxNote + (insertThrown?.let {
+                        "insert threw ${it.javaClass.name}: ${it.message}"
+                    } ?: "insert returned null"),
+                )
+            }
+            var writeDetail = ""
+            val ok = runCatching {
+                resolver.openOutputStream(uri, "w")!!.use { out ->
+                    insertFile.inputStream().buffered().use { it.copyTo(out) }
+                }
+                val updated = resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+                if (updated <= 0) {
+                    writeDetail = "the un-pending update matched no row"
+                    throw IllegalStateException(writeDetail)
+                }
+            }.onFailure { e ->
+                if (writeDetail.isEmpty()) {
+                    writeDetail = "write threw ${e.javaClass.name}: ${e.message}"
+                }
+            }.isSuccess
+            if (!ok) {
+                runCatching { resolver.delete(uri, null, null) }
+                return PublishOutcome.Refused(
+                    "the song's file couldn't be finished writing",
+                    remuxNote + writeDetail,
+                )
+            }
+            if (segment.title.isNotBlank()) LocalMetadata.edit(uri.toString(), segment.title, segment.artist, album)
+            return PublishOutcome.Saved(
+                LocalTrack(
+                    id = runCatching { ContentUris.parseId(uri) }.getOrDefault(0L),
+                    uri = uri, title = segment.title, artist = segment.artist, album = album,
+                    durationMs = segment.durationMs, artUri = albumArtUri(context, uri), folder = ShareImport.RECEIVE_PATH,
+                ),
+            )
+        } finally {
+            oggFile?.delete()
         }
-        if (segment.title.isNotBlank()) LocalMetadata.edit(uri.toString(), segment.title, segment.artist, album)
-        return PublishOutcome.Saved(
-            LocalTrack(
-                id = runCatching { ContentUris.parseId(uri) }.getOrDefault(0L),
-                uri = uri, title = segment.title, artist = segment.artist, album = album,
-                durationMs = segment.durationMs, artUri = albumArtUri(context, uri), folder = ShareImport.RECEIVE_PATH,
-            ),
-        )
     }
 
     private fun albumArtUri(context: Context, uri: Uri): Uri {

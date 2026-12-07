@@ -90,11 +90,10 @@ class YoutubeSaveReproductionTest {
         )
     }
 
-    @Test
-    fun publishingAWebmSongLandsItInTheMusicLibrary() {
-        val context = RuntimeEnvironment.getApplication()
-        // Robolectric ships no media provider; register a file-backed one so
-        // the production publish runs its real insert/stream/update calls.
+    private fun registerProvider(context: android.content.Context): FakeMediaStoreProvider {
+        // Robolectric ships no media provider; register the file-backed
+        // stand-in so the production publish runs its real
+        // insert/stream/update calls against the real provider's rules.
         val provider = FakeMediaStoreProvider()
         val info = android.content.pm.ProviderInfo().apply {
             authority = "media"
@@ -105,6 +104,13 @@ class YoutubeSaveReproductionTest {
         }
         provider.attachInfo(context, info)
         org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("media", provider)
+        return provider
+    }
+
+    @Test
+    fun publishingAWebmSongLandsItInTheMusicLibrary() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = registerProvider(context)
         LocalMetadata.init(context)
         val outcome = YoutubeSplit.publish(
             context, fixtureFile(), wholeSegment(),
@@ -114,6 +120,88 @@ class YoutubeSaveReproductionTest {
         assertNotNull("publish saved nothing: $outcome", saved)
         assertEquals("Frank Ocean - American Wedding (Lyrics)", saved!!.track.title)
         assertEquals("Lyrica Drift", saved.track.artist)
+        // The song must land in a form the real library accepts as music:
+        // one stored row, declared audio/ogg under an .ogg name (v49).
+        val stored = provider.stored.values.single()
+        assertEquals("audio/ogg", stored.values.getAsString(android.provider.MediaStore.MediaColumns.MIME_TYPE))
+        val displayName = stored.values.getAsString(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
+        assertTrue("display name: $displayName", displayName!!.endsWith(".ogg"))
+        val bytes = stored.file.readBytes()
+        assertTrue("the stored file is an Ogg stream", bytes.copyOfRange(0, 4).contentEquals("OggS".toByteArray()))
+        assertTrue("the stored file carries the Opus head", String(bytes, Charsets.ISO_8859_1).contains("OpusHead"))
+        // And it is a COMPLETE stream: every page checksummed, the two
+        // header packets, then all 9,980 frames of the converter's file
+        // (the independent count; the extractor's read drops the 3-byte
+        // end-of-stream packet and says 9,979), tagged in the file itself.
+        val ogg = parseOgg(bytes)
+        assertTrue("every page's CRC validates", ogg.pages.all { it.crcOk })
+        assertEquals(9_980 + 2, ogg.packets.size)
+        val tags = String(ogg.packets[1], Charsets.UTF_8)
+        assertTrue(tags.contains("TITLE=Frank Ocean - American Wedding (Lyrics)"))
+        assertTrue(tags.contains("ARTIST=Lyrica Drift"))
+    }
+
+    @Test
+    fun publishingTwoSongsOfOnePlaylistLandsBoth() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = registerProvider(context)
+        LocalMetadata.init(context)
+        val album = "Frank Ocean - American Wedding (Lyrics)"
+        val first = YoutubeSplit.publish(context, fixtureFile(), wholeSegment(), album, 1, "audio/webm")
+        val secondSegment = YtSegment(0, 200_000, "Second Song", "Someone")
+        val second = YoutubeSplit.publish(context, fixtureFile(), secondSegment, album, 2, "audio/webm")
+        assertTrue("first song: $first", first is YoutubeSplit.PublishOutcome.Saved)
+        assertTrue("second song: $second", second is YoutubeSplit.PublishOutcome.Saved)
+        val names = provider.stored.values.map {
+            it.values.getAsString(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
+        }
+        assertEquals(2, names.size)
+        assertTrue("names: $names", names.any { it!!.startsWith("01 - ") && it.endsWith(".ogg") })
+        assertTrue("names: $names", names.any { it!!.startsWith("02 - Second Song") && it.endsWith(".ogg") })
+    }
+
+    /**
+     * The stand-in's fidelity, pinned directly: it must refuse exactly what
+     * the real MediaProvider refuses (the v48 insert, and a video type in
+     * the audio collection) and accept the types the library takes as music.
+     * If this test ever passes against an accept-anything provider, the
+     * publish tests above mean nothing again.
+     */
+    @Test
+    fun theStandInRefusesWhatTheRealProviderRefuses() {
+        val context = RuntimeEnvironment.getApplication()
+        registerProvider(context)
+        val resolver = context.contentResolver
+        val collection = android.provider.MediaStore.Audio.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL,
+        )
+        fun values(mime: String, name: String) = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.Audio.Media.MIME_TYPE, mime)
+            put(android.provider.MediaStore.Audio.Media.RELATIVE_PATH, com.music.spotui.share.ShareImport.RECEIVE_PATH)
+            put(android.provider.MediaStore.Audio.Media.IS_PENDING, 1)
+        }
+        // The v48 insert, verbatim: audio/webm under a .webm name.
+        val webmRefusal = try {
+            resolver.insert(collection, values("audio/webm", "01 - Song.webm"))
+            null
+        } catch (e: IllegalArgumentException) {
+            e
+        }
+        assertNotNull("the real provider refuses audio/webm; the stand-in must too", webmRefusal)
+        assertEquals("Unsupported MIME type audio/webm", webmRefusal!!.message)
+        // A known type of the wrong family is refused by the second gate.
+        val videoRefusal = try {
+            resolver.insert(collection, values("video/webm", "01 - Song.webm"))
+            null
+        } catch (e: IllegalArgumentException) {
+            e
+        }
+        assertNotNull("a video type in the audio collection must be refused", videoRefusal)
+        assertTrue(videoRefusal!!.message!!.contains("cannot be inserted into"))
+        // The music types are accepted.
+        assertNotNull(resolver.insert(collection, values("audio/ogg", "01 - Song.ogg")))
+        assertNotNull(resolver.insert(collection, values("audio/mp4", "02 - Song.m4a")))
     }
 }
 
@@ -309,26 +397,92 @@ class WebmFileExtractorShadow {
 }
 
 /**
- * A minimal file-backed stand-in for the media provider, so the production
+ * A file-backed stand-in for the media provider, so the production
  * publish's real ContentResolver calls (insert, openOutputStream, update)
  * have somewhere real to land under Robolectric, which ships no provider
  * for the "media" authority.
+ *
+ * The stand-in is HARDENED (v49): its insert enforces the real provider's
+ * MIME gates, because the v48 round proved an accept-anything stand-in is
+ * worse than none — it cleared a publish the real library refused, and the
+ * refusal shipped. The gates are a miniature of
+ * MediaProvider.ensureFileColumns (AOSP, packages/modules/MediaProvider,
+ * MediaProvider.java), which every Audio-collection insert passes through:
+ *
+ *  1. If the MIME type has no extension in the platform's table
+ *     (MimeTypeMap.getExtensionFromMimeType == null), the only rescue is
+ *     the display name's extension resolving to a type of the collection's
+ *     own family; failing that, a modern-target app gets
+ *     IllegalArgumentException("Unsupported MIME type …"). "audio/webm"
+ *     has no table entry at all — WebM is registered only as "video/webm"
+ *     (MediaFile FILE_TYPE_WEBM, in the video range) — and the ".webm"
+ *     name resolves to that video type, so the rescue fails too.
+ *  2. A type whose family (MimeUtils.resolveMediaType is prefix-based:
+ *     audio/…, video/…, image/…) is not the collection's is refused with
+ *     "MIME type … cannot be inserted into …".
+ *
+ * The tables below carry only the types these tests exercise, transcribed
+ * from the same AOSP tables.
  */
 class FakeMediaStoreProvider : android.content.ContentProvider() {
-    private val files = mutableMapOf<String, File>()
+
+    /** One accepted row: the values it was inserted with and its file. */
+    class Stored(val values: android.content.ContentValues, val file: File)
+
+    val stored = LinkedHashMap<String, Stored>()
     private var nextId = 1000L
 
     override fun onCreate(): Boolean = true
 
     override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri {
+        enforceAudioMimeGates(values)
         val id = nextId++
         val out = android.net.Uri.parse("content://media/external_primary/audio/media/$id")
-        files[out.toString()] = File.createTempFile("fake-media-$id", ".bin")
+        val file = File.createTempFile("fake-media-$id", ".bin")
+        stored[out.toString()] = Stored(android.content.ContentValues(values), file)
         return out
     }
 
+    private fun enforceAudioMimeGates(values: android.content.ContentValues?) {
+        val mime = values?.getAsString(android.provider.MediaStore.MediaColumns.MIME_TYPE) ?: return
+        val displayName = values.getAsString(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
+        // android.webkit.MimeTypeMap, transcribed for the exercised types:
+        // note the absence of "audio/webm" — the convicted gap.
+        val extensionForMime = mapOf(
+            "audio/mpeg" to "mp3", "audio/mp4" to "m4a", "audio/ogg" to "ogg",
+            "audio/flac" to "flac", "video/webm" to "webm", "video/mp4" to "mp4",
+        )
+        val mimeForExtension = mapOf(
+            "mp3" to "audio/mpeg", "m4a" to "audio/mp4", "ogg" to "audio/ogg",
+            "flac" to "audio/flac", "webm" to "video/webm", "mp4" to "video/mp4",
+        )
+        // MimeUtils.resolveMediaType: prefix-based family resolution.
+        fun familyOf(m: String): Int = when {
+            m.startsWith("audio/") -> 2 // FileColumns.MEDIA_TYPE_AUDIO
+            m.startsWith("video/") -> 3 // FileColumns.MEDIA_TYPE_VIDEO
+            m.startsWith("image/") -> 1 // FileColumns.MEDIA_TYPE_IMAGE
+            else -> 0
+        }
+        var effectiveMime = mime
+        if (extensionForMime[mime] == null) {
+            val ext = displayName?.substringAfterLast('.', "")?.lowercase()
+            val fromExt = ext?.let { mimeForExtension[it] }
+            if (fromExt != null && familyOf(fromExt) == 2) {
+                effectiveMime = fromExt // the provider substitutes and carries on
+            } else {
+                throw IllegalArgumentException("Unsupported MIME type $mime")
+            }
+        }
+        if (familyOf(effectiveMime) != 2) {
+            throw IllegalArgumentException(
+                "MIME type $effectiveMime cannot be inserted into " +
+                    "content://media/external/audio/media; expected MIME type under audio/*",
+            )
+        }
+    }
+
     override fun openFile(uri: android.net.Uri, mode: String): android.os.ParcelFileDescriptor {
-        val file = files[uri.toString()] ?: throw java.io.FileNotFoundException(uri.toString())
+        val file = stored[uri.toString()]?.file ?: throw java.io.FileNotFoundException(uri.toString())
         return android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_WRITE)
     }
 
