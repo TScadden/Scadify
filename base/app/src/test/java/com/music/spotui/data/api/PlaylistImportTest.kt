@@ -19,6 +19,44 @@ class PlaylistImportTest {
         assertEquals(PlaylistLink.Spotify(id), PlaylistLinks.parse("  https://open.spotify.com/playlist/$id  "))
     }
 
+    @Test fun youtubePlaylistLinksInTheirShapes() {
+        val list = "PLNB3sp9tcElSKSBf1Zd49ZGj1SsFYhKEq"
+        // The /playlist path on every YouTube host: a playlist import (v50).
+        assertEquals(
+            PlaylistLink.YouTubePlaylist(list),
+            PlaylistLinks.parse("https://youtube.com/playlist?list=$list"),
+        )
+        assertEquals(
+            PlaylistLink.YouTubePlaylist(list),
+            PlaylistLinks.parse("https://www.youtube.com/playlist?list=$list"),
+        )
+        assertEquals(
+            PlaylistLink.YouTubePlaylist(list),
+            PlaylistLinks.parse("https://music.youtube.com/playlist?list=$list"),
+        )
+        assertEquals(
+            PlaylistLink.YouTubePlaylist(list),
+            PlaylistLinks.parse("https://m.youtube.com/playlist?list=$list&feature=share"),
+        )
+        assertEquals(
+            PlaylistLink.YouTubePlaylist(list),
+            PlaylistLinks.parse("https://youtu.be/playlist?list=$list"),
+        )
+        // A watch link carrying a list= is the VIDEO it names — a video in a
+        // playlist is imported as a video, never as the whole list.
+        assertEquals(
+            PlaylistLink.YouTube("94rTIxrEf5o"),
+            PlaylistLinks.parse("https://www.youtube.com/watch?v=94rTIxrEf5o&list=$list"),
+        )
+        assertEquals(
+            PlaylistLink.YouTube("94rTIxrEf5o"),
+            PlaylistLinks.parse("https://youtu.be/94rTIxrEf5o?list=$list"),
+        )
+        // A /playlist link with no usable list id is not a playlist link.
+        assertEquals(PlaylistLink.Unknown, PlaylistLinks.parse("https://www.youtube.com/playlist"))
+        assertEquals(PlaylistLink.Unknown, PlaylistLinks.parse("https://www.youtube.com/playlist?list=short"))
+    }
+
     @Test fun amazonAndGarbageLinks() {
         // Editorial and user playlists, on the .com host and a regional one: the link
         // is kept whole, because its host and territory suffix are part of the address

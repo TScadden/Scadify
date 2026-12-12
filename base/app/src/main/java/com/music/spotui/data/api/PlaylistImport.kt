@@ -32,12 +32,28 @@ sealed interface PlaylistLink {
      * *playlist* link (a list id, no video) is not this and stays [Unknown].
      */
     data class YouTube(val videoId: String) : PlaylistLink
+
+    /**
+     * A YouTube playlist (a /playlist link: a list id and no video): a list of
+     * separate videos, each fetched through the user's converter and saved as
+     * one song of a new local playlist (see YoutubePlaylistImport, v50). A
+     * watch link that merely carries a list= parameter is a video in a
+     * playlist, not this — only the /playlist path, which names no video,
+     * is a playlist.
+     */
+    data class YouTubePlaylist(val listId: String) : PlaylistLink
     object Unknown : PlaylistLink
 }
 
 object PlaylistLinks {
     private val SPOTIFY_ID = Regex("[A-Za-z0-9]{16,32}")
     private val YOUTUBE_ID = Regex("[A-Za-z0-9_-]{11}")
+    private val YOUTUBE_LIST_ID = Regex("[A-Za-z0-9_-]{10,}")
+
+    /** A link's list= query parameter, when it carries one. */
+    private fun listParam(s: String): String =
+        s.substringAfter('?', "").substringBefore('#')
+            .split('&').firstOrNull { it.startsWith("list=") }?.substring(5).orEmpty()
 
     fun parse(raw: String): PlaylistLink {
         val s = raw.trim()
@@ -67,10 +83,25 @@ object PlaylistLinks {
         // ([seg] counts the host as its first element; [path] is what follows it.)
         val path = seg.drop(1)
         if (host == "youtu.be") {
+            // youtu.be/playlist?list=… names a playlist, not a video; a
+            // youtu.be/<id> carrying a list= is still the video it names.
+            if (path.firstOrNull()?.substringBefore('?') == "playlist") {
+                val list = listParam(s)
+                return if (YOUTUBE_LIST_ID.matches(list)) PlaylistLink.YouTubePlaylist(list)
+                else PlaylistLink.Unknown
+            }
             val id = path.firstOrNull()?.substringBefore('?')?.substringBefore('#').orEmpty()
             return if (YOUTUBE_ID.matches(id)) PlaylistLink.YouTube(id) else PlaylistLink.Unknown
         }
         if (host == "youtube.com" || host.endsWith(".youtube.com")) {
+            // The /playlist path names a list and no video: a playlist
+            // import. (A /watch path carrying the same list= parameter is
+            // the video it names — the branch below.)
+            if (path.firstOrNull()?.substringBefore('?') == "playlist") {
+                val list = listParam(s)
+                return if (YOUTUBE_LIST_ID.matches(list)) PlaylistLink.YouTubePlaylist(list)
+                else PlaylistLink.Unknown
+            }
             if (path.firstOrNull()?.substringBefore('?') == "watch") {
                 val query = s.substringAfter('?', "").substringBefore('#')
                 val id = query.split('&').firstOrNull { it.startsWith("v=") }?.substring(2).orEmpty()
@@ -101,6 +132,7 @@ fun importedOrigin(p: ImportedPlaylist): String = p.origin.ifBlank {
         // A YouTube import makes a LOCAL playlist, never an ImportedPlaylist, so
         // no stored playlist can carry this origin; the branch exists for the when.
         is PlaylistLink.YouTube -> "youtube"
+        is PlaylistLink.YouTubePlaylist -> "youtube"
         PlaylistLink.Unknown -> if (p.sourceUrl.isBlank()) "csv" else ""
     }
 }

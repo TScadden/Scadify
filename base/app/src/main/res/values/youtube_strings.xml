@@ -39,6 +39,21 @@
     <string name="youtube_import_converter_fallback">Your converter couldn\'t fetch that one, trying the built-in way…</string>
     <string name="youtube_import_not_playlist_or_song">This doesn\'t look like a playlist video or a single song, so nothing has been fetched yet.</string>
     <string name="youtube_import_save_one_song_anyway">Save it as one song anyway</string>
+    <!-- A YouTube playlist import (v50): the playlist's videos, fetched one by one through the converter. -->
+    <string name="youtube_playlist_title">Import a YouTube playlist</string>
+    <string name="youtube_playlist_reading">Reading the playlist…</string>
+    <string name="youtube_playlist_needs_converter">Playlist imports fetch every song through your converter, and none is set up yet. Add your converter in Settings → YouTube converter, then paste the link again.</string>
+    <string name="youtube_playlist_song_progress">Song %1$d of %2$d — %3$s</string>
+    <string name="youtube_playlist_done">Made the playlist “%1$s” with all %2$d songs.</string>
+    <string name="youtube_playlist_done_partial">Made the playlist “%1$s” with %2$d of %3$d songs.</string>
+    <string name="youtube_playlist_skipped">Skipped: %1$s — %2$s</string>
+    <string name="youtube_playlist_first_page">YouTube\'s page listed only the first %1$d of this playlist\'s %2$d songs, so the import covers those %1$d.</string>
+    <string name="youtube_playlist_first_page_unknown">YouTube\'s page listed only the first %1$d songs and didn\'t state the playlist\'s full count, so the import covers those %1$d.</string>
+    <string name="youtube_playlist_cancelled_partial">Stopped — %1$d songs are saved in “%2$s”.</string>
+    <string name="youtube_playlist_unreachable">Couldn\'t read that playlist. Check the link and your connection.</string>
+    <string name="youtube_playlist_empty">That playlist\'s page listed no songs to import.</string>
+    <string name="youtube_playlist_nothing_saved">None of the songs could be saved. The Read details below say why, song by song.</string>
+    <string name="youtube_playlist_cancelled">Cancelled — nothing was kept.</string>
     <string name="settings_converter_title">YouTube converter</string>
     <string name="settings_converter_detail">Your own converter service fetches a YouTube video\'s audio for the import, on a machine you control. Leave both fields blank to turn it off and use the built-in way.</string>
     <string name="settings_converter_address">Converter address</string>
