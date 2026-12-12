@@ -69,15 +69,43 @@ class YoutubePlaylistParseTest {
         assertEquals("94rTIxrEf5o", read.entries.first().videoId)
     }
 
-    private fun lockup(id: String, title: String, duration: String, channel: String) = JSONObject(
-        """{"lockupViewModel":{"contentId":"$id","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
-          "metadata":{"lockupMetadataViewModel":{"title":{"content":"$title"},
-            "metadata":{"contentMetadataViewModel":{"metadataRows":[
-              {"metadataParts":[{"text":{"content":"$channel"}}]}]}}},
-          "contentImage":{"thumbnailViewModel":{"overlays":[
-            {"thumbnailBottomOverlayViewModel":{"badges":[
-              {"thumbnailBadgeViewModel":{"text":"$duration"}}]}}]}}}}""",
-    )
+    /** One video lockup in the page's current shape, built node by node. */
+    private fun lockup(id: String, title: String, duration: String, channel: String): JSONObject {
+        val channelRow = JSONObject().put(
+            "metadataParts",
+            org.json.JSONArray().put(JSONObject().put("text", JSONObject().put("content", channel))),
+        )
+        val badge = JSONObject().put(
+            "thumbnailBadgeViewModel",
+            JSONObject().put("text", duration),
+        )
+        val overlay = JSONObject().put(
+            "thumbnailBottomOverlayViewModel",
+            JSONObject().put("badges", org.json.JSONArray().put(badge)),
+        )
+        val meta = JSONObject()
+            .put("title", JSONObject().put("content", title))
+            .put(
+                "metadata",
+                JSONObject().put(
+                    "contentMetadataViewModel",
+                    JSONObject().put("metadataRows", org.json.JSONArray().put(channelRow)),
+                ),
+            )
+        val lockupMeta = JSONObject().put("lockupMetadataViewModel", meta)
+        val image = JSONObject().put(
+            "thumbnailViewModel",
+            JSONObject().put("overlays", org.json.JSONArray().put(overlay)),
+        )
+        return JSONObject().put(
+            "lockupViewModel",
+            JSONObject()
+                .put("contentId", id)
+                .put("contentType", "LOCKUP_CONTENT_TYPE_VIDEO")
+                .put("metadata", lockupMeta)
+                .put("contentImage", image),
+        )
+    }
 
     private fun pageWith(entries: List<JSONObject>, statedTotal: String?, continuation: Boolean): JSONObject {
         val contents = JSONObject()
