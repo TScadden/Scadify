@@ -116,15 +116,33 @@ class YoutubePlaylistParseTest {
         root.put("contents", contents)
         root.put("metadata", JSONObject().put("playlistMetadataRenderer", JSONObject().put("title", "Synthetic List")))
         if (statedTotal != null) {
-            root.put(
-                "header",
-                JSONObject(
-                    """{"pageHeaderRenderer":{"pageTitle":"Synthetic List","content":{"pageHeaderViewModel":
-                      {"metadata":{"contentMetadataViewModel":{"metadataRows":[
-                        {"metadataParts":[{"text":{"content":"A Channel"}},
-                                          {"text":{"content":"$statedTotal"}}]}]}}}}}}""",
-                ),
+            // The header subtree, built node by node: a channel part and the
+            // stated-total part ("150 videos") the parser reads its total from.
+            val parts = org.json.JSONArray()
+            parts.put(JSONObject().put("text", JSONObject().put("content", "A Channel")))
+            parts.put(JSONObject().put("text", JSONObject().put("content", statedTotal)))
+            val header = JSONObject().put(
+                "pageHeaderRenderer",
+                JSONObject()
+                    .put("pageTitle", "Synthetic List")
+                    .put(
+                        "content",
+                        JSONObject().put(
+                            "pageHeaderViewModel",
+                            JSONObject().put(
+                                "metadata",
+                                JSONObject().put(
+                                    "contentMetadataViewModel",
+                                    JSONObject().put(
+                                        "metadataRows",
+                                        org.json.JSONArray().put(JSONObject().put("metadataParts", parts)),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
             )
+            root.put("header", header)
         }
         return root
     }
@@ -187,6 +205,9 @@ class YoutubePlaylistParseTest {
  * per video), the page read stood in for, and the publish stood in for —
  * the production session, its order, its skips and its assembly are
  * what's pinned. The end-to-end proof is the paste against the real Pi.
+ * Each test names its playlist distinctly: the local playlist store
+ * persists across this class's methods, and a shared name would hand a
+ * test an earlier test's playlist.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = android.app.Application::class)
@@ -265,7 +286,7 @@ class YoutubePlaylistImportSessionTest {
         val context = RuntimeEnvironment.getApplication()
         LocalPlaylists.init(context)
         ImportedPlaylists.init(context)
-        val read = YtPlaylistRead("Test List", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
+        val read = YtPlaylistRead("Test List Order", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
         val session = session(context, read)
         session.completer = { songs -> songs }
         val ids = AtomicInteger(100)
@@ -285,7 +306,7 @@ class YoutubePlaylistImportSessionTest {
         assertEquals(3, done.savedLocal)
         assertTrue(done.skipped.isEmpty())
         assertFalse(done.cancelled)
-        val playlist = LocalPlaylists.list().single { it.name == "Test List" }
+        val playlist = LocalPlaylists.list().single { it.name == "Test List Order" }
         assertEquals(
             listOf("Song One", "Song Two", "Song Three"),
             playlist.items.map { it.title },
@@ -303,7 +324,7 @@ class YoutubePlaylistImportSessionTest {
         val context = RuntimeEnvironment.getApplication()
         LocalPlaylists.init(context)
         ImportedPlaylists.init(context)
-        val read = YtPlaylistRead("Test List", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
+        val read = YtPlaylistRead("Test List Skip", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
         val session = session(context, read, failing = setOf("video000002"))
         session.completer = { songs -> songs }
         val ids = AtomicInteger(200)
@@ -324,7 +345,7 @@ class YoutubePlaylistImportSessionTest {
             "skip reason: ${done.skipped[0].reason}",
             done.skipped[0].reason.contains("the converter couldn't fetch it"),
         )
-        val playlist = LocalPlaylists.list().single { it.name == "Test List" }
+        val playlist = LocalPlaylists.list().single { it.name == "Test List Skip" }
         assertEquals(listOf("Song One", "Song Three"), playlist.items.map { it.title })
         assertTrue(
             "readout: ${session.readout.text()}",
@@ -338,7 +359,7 @@ class YoutubePlaylistImportSessionTest {
         val context = RuntimeEnvironment.getApplication()
         LocalPlaylists.init(context)
         ImportedPlaylists.init(context)
-        val read = YtPlaylistRead("Test List", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
+        val read = YtPlaylistRead("Test List Match", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
         val session = session(context, read)
         session.completer = { songs ->
             songs.map { if (it.title == "Song Two") it.copy(catalogKey = "deezer:test") else it }
@@ -367,7 +388,7 @@ class YoutubePlaylistImportSessionTest {
         assertEquals(1, done.foundReal)
         assertEquals(2, done.savedLocal)
         assertEquals("the matched song is never published", 2, publishes.get())
-        val playlist = LocalPlaylists.list().single { it.name == "Test List" }
+        val playlist = LocalPlaylists.list().single { it.name == "Test List Match" }
         assertEquals(
             listOf("Song One", "Song Two", "Song Three"),
             playlist.items.map { it.title },
@@ -382,7 +403,7 @@ class YoutubePlaylistImportSessionTest {
         ImportedPlaylists.init(context)
         val listReads = AtomicInteger(0)
         val hunts = AtomicInteger(0)
-        val read = YtPlaylistRead("Test List", entries("Song One"), 1, truncated = false)
+        val read = YtPlaylistRead("Test List None", entries("Song One"), 1, truncated = false)
         val session = YoutubePlaylistImportSession(context, "PLtestlist50")
         session.listReader = { _, _ -> listReads.incrementAndGet(); read }
         session.converterConfigProvider = { null }
@@ -396,7 +417,7 @@ class YoutubePlaylistImportSessionTest {
         assertEquals(YoutubePlaylistImportState.NoConverter, end)
         assertEquals("the playlist page is never even read", 0, listReads.get())
         assertEquals(0, hunts.get())
-        assertTrue(LocalPlaylists.list().none { it.name == "Test List" })
+        assertTrue(LocalPlaylists.list().none { it.name == "Test List None" })
         scope.coroutineContext[Job]?.cancel()
     }
 
@@ -405,7 +426,7 @@ class YoutubePlaylistImportSessionTest {
         val context = RuntimeEnvironment.getApplication()
         LocalPlaylists.init(context)
         ImportedPlaylists.init(context)
-        val read = YtPlaylistRead("Test List", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
+        val read = YtPlaylistRead("Test List Cancel", entries("Song One", "Song Two", "Song Three"), 3, truncated = false)
         val session = session(context, read)
         session.completer = { songs -> songs }
         val ids = AtomicInteger(400)
@@ -424,7 +445,7 @@ class YoutubePlaylistImportSessionTest {
         assertTrue("expected Done, was $end (${session.readout.text()})", done != null)
         assertTrue(done!!.cancelled)
         assertEquals(1, done.made)
-        val playlist = LocalPlaylists.list().single { it.name == "Test List" }
+        val playlist = LocalPlaylists.list().single { it.name == "Test List Cancel" }
         assertEquals(listOf("Song One"), playlist.items.map { it.title })
         scope.coroutineContext[Job]?.cancel()
     }
