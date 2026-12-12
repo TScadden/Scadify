@@ -180,6 +180,7 @@ fun ImportPlaylistDialog(navController: NavController, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var amazon by remember { mutableStateOf<com.music.spotui.data.api.AmazonReadSession?>(null) }
     var youtube by remember { mutableStateOf<com.music.spotui.data.api.YoutubeImportSession?>(null) }
+    var youtubePlaylist by remember { mutableStateOf<com.music.spotui.data.api.YoutubePlaylistImportSession?>(null) }
     /** The fetched read's journal on screen (the Read details affordance), when asked for. */
     var showReadDetails by remember { mutableStateOf(false) }
     val fieldColors = TextFieldDefaults.colors(
@@ -241,6 +242,10 @@ fun ImportPlaylistDialog(navController: NavController, onDismiss: () -> Unit) {
                 busy = true; error = null
                 youtube = com.music.spotui.data.api.YoutubeImportSession(context, parsed.videoId, link.trim())
             }
+            is PlaylistLink.YouTubePlaylist -> {
+                busy = true; error = null
+                youtubePlaylist = com.music.spotui.data.api.YoutubePlaylistImportSession(context, parsed.listId, link.trim())
+            }
             PlaylistLink.Unknown -> error = context.getString(R.string.import_bad_link)
         }
     }
@@ -262,6 +267,16 @@ fun ImportPlaylistDialog(navController: NavController, onDismiss: () -> Unit) {
                 navController.navigate(localPlaylistRoute(playlistId))
             },
             onClose = { youtube = null; busy = false },
+        )
+    }
+    youtubePlaylist?.let { session ->
+        YoutubePlaylistImportDialog(
+            session = session,
+            onOpen = { playlistId ->
+                youtubePlaylist = null; busy = false; onDismiss()
+                navController.navigate(localPlaylistRoute(playlistId))
+            },
+            onClose = { youtubePlaylist = null; busy = false },
         )
     }
     AlertDialog(
@@ -781,6 +796,229 @@ private fun YoutubeImportDialog(
         )
     }
 }
+
+/**
+ * A YouTube playlist being imported: the session's own states in plain
+ * words — reading the playlist's page, then song by song through the
+ * converter (each song's step in the single-video import's words) — and
+ * an ending that says what actually happened: the playlist and its split
+ * between real songs and saved files, every skipped song named with its
+ * reason, and the first-page note when YouTube's page showed only the
+ * first page of a longer list. Cancelling stops after the current song;
+ * the songs already saved stay, and the ending says how many made it.
+ */
+@Composable
+private fun YoutubePlaylistImportDialog(
+    session: com.music.spotui.data.api.YoutubePlaylistImportSession,
+    onOpen: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    androidx.compose.runtime.DisposableEffect(session) { onDispose { session.cancel() } }
+    androidx.compose.runtime.LaunchedEffect(session) { session.start(scope) }
+    val state by session.state.collectAsState()
+    val done = state as? com.music.spotui.data.api.YoutubePlaylistImportState.Done
+    val failed = state as? com.music.spotui.data.api.YoutubePlaylistImportState.Failed
+    val noConverter = state == com.music.spotui.data.api.YoutubePlaylistImportState.NoConverter
+    val terminal = done != null || failed != null || noConverter
+    /** The import's facts on screen (the Read details affordance), when asked for. */
+    var showReadDetails by remember { mutableStateOf(false) }
+    AlertDialog(
+        // While the import works, a dismiss asks it to stop and the dialog
+        // stays to show the ending; once it has ended, a dismiss closes.
+        onDismissRequest = { if (terminal) onClose() else session.cancel() },
+        containerColor = SheetColor,
+        title = { Text(stringResource(R.string.youtube_playlist_title), color = AppText) },
+        text = {
+            Column {
+                when (val s = state) {
+                    com.music.spotui.data.api.YoutubePlaylistImportState.ReadingList ->
+                        Text(stringResource(R.string.youtube_playlist_reading), color = AppMuted, fontSize = 14.sp)
+                    com.music.spotui.data.api.YoutubePlaylistImportState.NoConverter ->
+                        Text(stringResource(R.string.youtube_playlist_needs_converter), color = AppText, fontSize = 14.sp)
+                    is com.music.spotui.data.api.YoutubePlaylistImportState.Working -> {
+                        Text(
+                            stringResource(R.string.youtube_playlist_song_progress, s.index, s.total, s.title),
+                            color = AppText, fontSize = 14.sp,
+                        )
+                        Text(
+                            youtubePlaylistPhaseText(s.phase),
+                            color = AppMuted, fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    is com.music.spotui.data.api.YoutubePlaylistImportState.Done -> {
+                        Text(
+                            when {
+                                s.cancelled ->
+                                    stringResource(R.string.youtube_playlist_cancelled_partial, s.made, s.name)
+                                s.made == s.total ->
+                                    stringResource(R.string.youtube_playlist_done, s.name, s.made)
+                                else ->
+                                    stringResource(R.string.youtube_playlist_done_partial, s.name, s.made, s.total)
+                            },
+                            color = AppText, fontSize = 14.sp,
+                        )
+                        Text(
+                            stringResource(R.string.youtube_import_split, s.foundReal, s.savedLocal),
+                            color = AppMuted, fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        if (s.firstPageOnly) {
+                            Text(
+                                if (s.declaredTotal != null) {
+                                    stringResource(R.string.youtube_playlist_first_page, s.total, s.declaredTotal)
+                                } else {
+                                    stringResource(R.string.youtube_playlist_first_page_unknown, s.total)
+                                },
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        s.skipped.forEach { skipped ->
+                            Text(
+                                stringResource(R.string.youtube_playlist_skipped, skipped.title, skipped.reason),
+                                color = AppMuted, fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        // The import's facts are the evidence a short haul
+                        // is diagnosed from — on a success as much as a
+                        // failure, as with the single-video import.
+                        TextButton(
+                            onClick = { showReadDetails = true },
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text(stringResource(R.string.import_read_details), color = Green, fontSize = 13.sp) }
+                    }
+                    is com.music.spotui.data.api.YoutubePlaylistImportState.Failed -> {
+                        Text(youtubePlaylistFailureText(s.failure), color = AppText, fontSize = 14.sp)
+                        TextButton(
+                            onClick = { showReadDetails = true },
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text(stringResource(R.string.import_read_details), color = Green, fontSize = 13.sp) }
+                    }
+                }
+                if (!terminal) {
+                    val progress: Float? = when (val s = state) {
+                        is com.music.spotui.data.api.YoutubePlaylistImportState.Working -> {
+                            val phaseFraction = when (val p = s.phase) {
+                                is com.music.spotui.data.api.YoutubeImportState.ConverterDownloading ->
+                                    if (p.totalBytes > 0) p.doneBytes.toFloat() / p.totalBytes else 0f
+                                is com.music.spotui.data.api.YoutubeImportState.Downloading ->
+                                    if (p.totalBytes > 0) p.doneBytes.toFloat() / p.totalBytes else 0f
+                                else -> 0f
+                            }
+                            ((s.index - 1) + phaseFraction.coerceIn(0f, 1f)) / s.total
+                        }
+                        else -> null
+                    }
+                    if (progress != null) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            color = Green, trackColor = AppText.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = Green, trackColor = AppText.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                done != null -> TextButton(onClick = { onOpen(done.playlistId) }) {
+                    Text(stringResource(R.string.youtube_import_open), color = Green)
+                }
+                terminal -> TextButton(onClick = onClose) {
+                    Text(stringResource(R.string.lbl_close), color = Green)
+                }
+            }
+        },
+        dismissButton = {
+            if (!terminal) {
+                TextButton(onClick = { session.cancel() }) {
+                    Text(stringResource(R.string.lbl_cancel), color = AppText)
+                }
+            }
+        },
+    )
+    // The import's facts, on request: the same copyable readout the
+    // single-video import shows (see YoutubePlaylistReadout).
+    if (showReadDetails) {
+        AlertDialog(
+            onDismissRequest = { showReadDetails = false },
+            containerColor = SheetColor,
+            title = { Text(stringResource(R.string.import_read_details), color = AppText) },
+            text = {
+                SelectionContainer {
+                    Text(
+                        session.readout.text(),
+                        color = AppText, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showReadDetails = false }) {
+                    Text(stringResource(R.string.lbl_close), color = Green)
+                }
+            },
+        )
+    }
+}
+
+/** The current song's step in plain words, from the single-video import's own states. */
+@Composable
+private fun youtubePlaylistPhaseText(phase: com.music.spotui.data.api.YoutubeImportState): String =
+    when (phase) {
+        com.music.spotui.data.api.YoutubeImportState.Reading ->
+            stringResource(R.string.youtube_import_reading)
+        com.music.spotui.data.api.YoutubeImportState.ConverterAsking ->
+            stringResource(R.string.youtube_import_converter_asking)
+        is com.music.spotui.data.api.YoutubeImportState.ConverterFetching ->
+            phase.detail.ifBlank { stringResource(R.string.youtube_import_converter_fetching) }
+        is com.music.spotui.data.api.YoutubeImportState.ConverterDownloading ->
+            if (phase.totalBytes > 0) {
+                stringResource(
+                    R.string.youtube_import_converter_downloading,
+                    (phase.doneBytes * 100 / phase.totalBytes).toInt(),
+                )
+            } else {
+                stringResource(R.string.youtube_import_converter_downloading_unknown)
+            }
+        is com.music.spotui.data.api.YoutubeImportState.Downloading ->
+            if (phase.totalBytes > 0) {
+                stringResource(
+                    R.string.youtube_import_downloading,
+                    (phase.doneBytes * 100 / phase.totalBytes).toInt(),
+                )
+            } else {
+                stringResource(R.string.youtube_import_downloading_unknown)
+            }
+        is com.music.spotui.data.api.YoutubeImportState.Cutting ->
+            stringResource(R.string.youtube_import_cutting, phase.done + 1, phase.total, phase.currentTitle)
+        com.music.spotui.data.api.YoutubeImportState.Matching ->
+            stringResource(R.string.youtube_import_matching)
+        else -> stringResource(R.string.youtube_import_reading)
+    }
+
+/** A YouTube playlist import refusal in plain words, from the failure itself. */
+@Composable
+private fun youtubePlaylistFailureText(failure: com.music.spotui.data.api.YoutubePlaylistFailure): String =
+    when (failure) {
+        com.music.spotui.data.api.YoutubePlaylistFailure.Unreachable ->
+            stringResource(R.string.youtube_playlist_unreachable)
+        com.music.spotui.data.api.YoutubePlaylistFailure.EmptyList ->
+            stringResource(R.string.youtube_playlist_empty)
+        com.music.spotui.data.api.YoutubePlaylistFailure.NothingSaved ->
+            stringResource(R.string.youtube_playlist_nothing_saved)
+        com.music.spotui.data.api.YoutubePlaylistFailure.Cancelled ->
+            stringResource(R.string.youtube_playlist_cancelled)
+    }
 
 /** A YouTube import refusal in plain words, from the failure itself. */
 @Composable
