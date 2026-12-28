@@ -79,4 +79,42 @@ class MixEditsTest {
         assertTrue(edit.fingerprint != edit.copy(style = MixPlan.Style.FADE).fingerprint)
         assertEquals(edit.fingerprint, edit.copy().fingerprint)
     }
+
+    private val manualEdit = MixEdit(MixPlan.Style.FADE, bars = 8, endBarOffset = 3, eq = true,
+        manual = true, startA = 100.25, endA = 116.5, entryB = 4.75)
+
+    @Test fun aManualEditRoundTripsWithItsModeAndTimes() {
+        MixEdits.edits.clear()
+        MixEdits.set("local:p1", "song-a", "song-b", manualEdit)
+        val text = MixEdits.writeText()
+        MixEdits.edits.clear()
+        assertNull(MixEdits.get("local:p1", "song-a", "song-b"))
+        MixEdits.read(text)
+        val back = MixEdits.get("local:p1", "song-a", "song-b")
+        assertEquals(manualEdit, back)
+        assertEquals(manualEdit.fingerprint, back!!.fingerprint)
+        assertTrue(back.manual)
+        MixEdits.edits.clear()
+    }
+
+    @Test fun aManualEditsFingerprintCoversTheModeAndTheTimes() {
+        // A changed time — or the mode itself — is another edit: a plan made from the old
+        // one must not be played under the new one's name.
+        assertTrue(manualEdit.fingerprint != manualEdit.copy(startA = 101.25).fingerprint)
+        assertTrue(manualEdit.fingerprint != manualEdit.copy(endA = 117.5).fingerprint)
+        assertTrue(manualEdit.fingerprint != manualEdit.copy(entryB = 5.75).fingerprint)
+        assertTrue(manualEdit.fingerprint != manualEdit.copy(manual = false).fingerprint)
+        assertEquals(manualEdit.fingerprint, manualEdit.copy().fingerprint)
+    }
+
+    @Test fun aFileWrittenBeforeManualModeLoadsAsAHelperEdit() {
+        // The pre-manual store shape: no mode, no times — the edit is the helper edit it was.
+        val text = "{\"local:p1\\nsong-a\\nsong-b\":{\"style\":\"BLEND\",\"bars\":12,\"offset\":2,\"eq\":false}}"
+        MixEdits.edits.clear()
+        MixEdits.read(text)
+        val back = MixEdits.get("local:p1", "song-a", "song-b")
+        assertEquals(edit, back)
+        assertFalse(back!!.manual)
+        MixEdits.edits.clear()
+    }
 }

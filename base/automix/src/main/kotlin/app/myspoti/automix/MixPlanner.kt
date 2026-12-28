@@ -91,6 +91,40 @@ object MixPlanner {
                    eq: Boolean, earliestExit: Double, s: Settings = Settings()): MixPlan? =
         planCustomDiagnosed(a, b, style, bars, endBarOffset, eq, earliestExit, s).plan
 
+    /**
+     * A manual (free-time) placement, built from its stated times alone — no analysis, no bar
+     * grid, no tempo match: the window on A is [startA]..[endA], B enters at [entryB] and plays
+     * at its natural speed (1.0), and [style] picks the levels curve the window runs (a manual
+     * blend is an unsynced one: its beats field is 0, like a fade's). The stated times are
+     * honoured exactly, subject only to the songs' own edges: the window is clamped inside A,
+     * the length is shortened to what B has left after its entry, and the placement is refused
+     * (null) when the window has already passed at [earliest] (the hand-placed rule, as in
+     * [planCustom]) or when less than [MixPlacement.MANUAL_MIN_SECONDS] of window survives.
+     * A duration of 0 or less (or not finite) means that song's length is unknown: no clamp is
+     * applied on that side beyond zero.
+     */
+    fun planManual(style: MixPlan.Style, startA: Double, endA: Double, entryB: Double,
+                   eq: Boolean, durationA: Double, durationB: Double, earliest: Double): MixPlan? {
+        if (!startA.isFinite() || !endA.isFinite() || !entryB.isFinite()) return null
+        var exit = startA.coerceAtLeast(0.0)
+        var end = endA
+        if (durationA.isFinite() && durationA > 0) {
+            end = min(end, durationA)
+            exit = min(exit, end)
+        }
+        if (exit < earliest) return null
+        var len = end - exit
+        if (len < MixPlacement.MANUAL_MIN_SECONDS) return null
+        val entry = entryB.coerceAtLeast(0.0)
+        if (durationB.isFinite() && durationB > 0) {
+            if (entry >= durationB) return null
+            len = min(len, durationB - entry)
+            if (len < MixPlacement.MANUAL_MIN_SECONDS) return null
+        }
+        return MixPlan(style, exit, entry, len, 1.0, 0, 0.5, 0.1, 1.0, 0.0,
+            "your mix: manual", matchA = 1.0, userEq = eq)
+    }
+
     /** Why a hand-placed transition ([planCustom]) cannot be honoured, in the order the planner checks. */
     sealed interface CustomRefusal {
         /** Either song has no bars at all: no bar grid to place a window on. */

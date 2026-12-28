@@ -19,9 +19,26 @@ data class MixEdit(
     val endBarOffset: Int,
     /** The DJ EQ and bass swap for this transition, over the global setting. */
     val eq: Boolean,
+    /**
+     * Placed freely in time (the editor's Manual mode), not on the bar grid: the player builds
+     * the plan from [startA], [endA] and [entryB] alone, and [bars]/[endBarOffset] are the
+     * helper placement the edit last snapped to (kept so switching back loses nothing).
+     */
+    val manual: Boolean = false,
+    /** A manual window's start on A, seconds. */
+    val startA: Double = 0.0,
+    /** A manual window's end on A, seconds. */
+    val endA: Double = 0.0,
+    /** Where B starts playing from under a manual window, seconds of B. */
+    val entryB: Double = 0.0,
 ) {
-    /** What identifies this exact edit, so a changed edit replaces a plan made from the old one. */
-    val fingerprint: String get() = "$style|$bars|$endBarOffset|$eq"
+    /**
+     * What identifies this exact edit, so a changed edit replaces a plan made from the old one.
+     * A manual edit's times are part of it (to the millisecond, the precision the store keeps).
+     */
+    val fingerprint: String get() = if (manual)
+        "$style|$bars|$endBarOffset|$eq|M|${Math.round(startA * 1000)}|${Math.round(endA * 1000)}|${Math.round(entryB * 1000)}"
+    else "$style|$bars|$endBarOffset|$eq|H"
 }
 
 /**
@@ -102,8 +119,13 @@ object MixEdits {
     /** The store's whole text form, for the round-trip test (the write side of [write]). */
     internal fun writeText(): String {
         val root = JSONObject()
-        for ((k, e) in edits) root.put(k, JSONObject()
-            .put("style", e.style.name).put("bars", e.bars).put("offset", e.endBarOffset).put("eq", e.eq))
+        for ((k, e) in edits) {
+            val o = JSONObject()
+                .put("style", e.style.name).put("bars", e.bars).put("offset", e.endBarOffset).put("eq", e.eq)
+            if (e.manual) o.put("manual", true)
+                .put("startA", e.startA).put("endA", e.endA).put("entryB", e.entryB)
+            root.put(k, o)
+        }
         return root.toString()
     }
 
@@ -114,7 +136,15 @@ object MixEdits {
             val k = names.getString(i)
             val o = root.optJSONObject(k) ?: continue
             val style = runCatching { MixPlan.Style.valueOf(o.optString("style")) }.getOrNull() ?: continue
-            edits[k] = MixEdit(style, o.optInt("bars", 8).coerceIn(1, 32), o.optInt("offset", 0).coerceAtLeast(0), o.optBoolean("eq", true))
+            // A file written before manual mode has no manual fields: a helper edit, as it was.
+            val manual = o.optBoolean("manual", false)
+            edits[k] = MixEdit(
+                style, o.optInt("bars", 8).coerceIn(1, 32), o.optInt("offset", 0).coerceAtLeast(0), o.optBoolean("eq", true),
+                manual = manual,
+                startA = if (manual) o.optDouble("startA", 0.0).coerceAtLeast(0.0) else 0.0,
+                endA = if (manual) o.optDouble("endA", 0.0).coerceAtLeast(0.0) else 0.0,
+                entryB = if (manual) o.optDouble("entryB", 0.0).coerceAtLeast(0.0) else 0.0,
+            )
         }
     }
 }
