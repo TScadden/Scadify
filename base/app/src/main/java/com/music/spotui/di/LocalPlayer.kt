@@ -606,13 +606,22 @@ object LocalPlayer {
      * The listener's plan for this pair — a preview's plan as given, else the playlist's saved edit
      * rebuilt by the planner — with its key; null: none saved, or the edit's window no longer fits
      * (already passed, a song too short), in which case this play falls back on the automatic plan.
+     * A manual edit is built from its stated times alone ([app.myspoti.automix.MixPlanner.planManual]),
+     * so it needs no analysis: [ra]/[rb] may be null and the songs' lengths come from [durA]/[durB]
+     * (the player's own duration for A, B's analysis or track length; a value of 0 or less, or not
+     * finite, leaves that side unclamped). A helper edit still needs both analyses, as before.
      */
-    private fun editedPlanFor(a: LocalTrack, b: LocalTrack, ra: app.myspoti.automix.TrackAnalysis, rb: app.myspoti.automix.TrackAnalysis, earliest: Double): Pair<app.myspoti.automix.MixPlan, String>? {
+    private fun editedPlanFor(a: LocalTrack, b: LocalTrack, ra: app.myspoti.automix.TrackAnalysis?, rb: app.myspoti.automix.TrackAnalysis?, earliest: Double, durA: Double, durB: Double): Pair<app.myspoti.automix.MixPlan, String>? {
         val ids = com.music.spotui.data.local.MixEdits.trackIdentity(a.uri) to com.music.spotui.data.local.MixEdits.trackIdentity(b.uri)
         previewPlan?.takeIf { previewPair == ids }?.let { return it to PREVIEW_KEY }
         val edit = com.music.spotui.data.local.MixEdits.playlistKeyOf(listUri)?.let { pk ->
             com.music.spotui.data.local.MixEdits.get(pk, ids.first, ids.second)
         } ?: return null
+        if (edit.manual) {
+            val plan = app.myspoti.automix.MixPlanner.planManual(edit.style, edit.startA, edit.endA, edit.entryB, edit.eq, durA, durB, earliest) ?: return null
+            return plan to edit.fingerprint
+        }
+        if (ra == null || rb == null) return null
         val plan = app.myspoti.automix.MixPlanner.planCustom(ra, rb, edit.style, edit.bars, edit.endBarOffset, edit.eq, earliest, com.music.spotui.automix.AutoMix.settings()) ?: return null
         return plan to edit.fingerprint
     }
@@ -863,9 +872,15 @@ object LocalPlayer {
         whyNot(refused)
         val segue = com.music.spotui.automix.AutoMix.segueActive
         if (ra != null && rb != null && preparationFailures < 2 && wantedKey == null && noMixFor?.first === ra && noMixFor?.second === rb) return null
-        if (ra != null && rb != null && preparationFailures < 2 && wantedKey != null) {
+        if (preparationFailures < 2 && wantedKey != null) {
             val earliest = (p.currentPosition + RUN_UP_MS + startLead + 500) / 1000.0
-            val edited = editedPlanFor(a, b, ra, rb, earliest)
+            // A manual edit (or a preview's plan) is honoured without analyses too: A's length
+            // is the player's own, B's its analysis's end or its track length.
+            val durA = p.duration.takeIf { it > 0 }?.let { it / 1000.0 }
+                ?: a.durationMs.takeIf { it > 0 }?.let { it / 1000.0 } ?: Double.POSITIVE_INFINITY
+            val durB = rb?.contentEnd
+                ?: b.durationMs.takeIf { it > 0 }?.let { it / 1000.0 } ?: Double.POSITIVE_INFINITY
+            val edited = editedPlanFor(a, b, ra, rb, earliest, durA, durB)
             if (edited != null) {
                 planned = Planned(cur, nextId, edited.first, ra, rb, savedKey = edited.second)
                 whyNot(null)
@@ -1023,7 +1038,7 @@ object LocalPlayer {
         val trackB = tracks.getOrNull(next) ?: return
         val earliest = (p.currentPosition + RUN_UP_MS + startLead + 500) / 1000.0
         // The listener's own plan for the pair needs no segue decision: it replaces the fallback too.
-        val edited = editedPlanFor(trackA, trackB, a, b, earliest)
+        val edited = editedPlanFor(trackA, trackB, a, b, earliest, a.duration, b.contentEnd)
         if (edited == null && !segueDecided(trackA, trackB, a, b, earliest)) return
         // Once per completed analysis pair, including pairs with no future musical cue.
         planned = Planned(p.currentMediaItemIndex, nextId, run.plan, a, b)

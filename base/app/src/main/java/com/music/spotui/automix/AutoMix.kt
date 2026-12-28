@@ -480,6 +480,39 @@ object AutoMix {
         }
     }
 
+    /** The peaks-only asks under way (the manual Mix editor's), kept apart from [editorAsked]. */
+    private val peaksAsked = HashSet<String>()
+
+    /**
+     * The waveform peaks of [uris] alone, without an analysis: the Mix editor's manual mode
+     * draws and drags on songs that could not be analysed, and the envelope decode is a much
+     * cheaper ask than the analysis that failed. [settled] runs on the worker once per song,
+     * peaks or none (a song that cannot even be decoded settles with no peaks, and the editor
+     * draws its window on a blank strip).
+     */
+    fun requestPeaks(uris: List<Uri>, settled: () -> Unit) {
+        val songs = uris.distinctBy(::requestId)
+        if (songs.isEmpty()) return
+        val fresh = synchronized(memory) { songs.filter { peaksAsked.add(requestId(it)) } }
+        if (fresh.isEmpty()) return
+        val epoch = cacheEpoch
+        for (uri in fresh) {
+            pool.submit(AnalysisPool.EDITOR) {
+                try {
+                    if (epoch == cacheEpoch) {
+                        val k = key(uri)
+                        if (!synchronized(memory) { peaksMemory.containsKey(k) } && loadPeaks(k) == null) {
+                            runCatching { decodePeaks(uri, epoch) }
+                        }
+                    }
+                } finally {
+                    synchronized(memory) { peaksAsked -= requestId(uri) }
+                    settled()
+                }
+            }
+        }
+    }
+
     /** One editor song: the full analysis (which now also captures peaks), or peaks alone when the analysis is already kept. */
     private fun editorSong(uri: Uri, epoch: Long) {
         val id = requestId(uri)

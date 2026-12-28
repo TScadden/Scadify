@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -143,14 +145,34 @@ fun MixEditorScreen(navController: NavController, playlistKey: String, idA: Stri
                 modifier = Modifier.padding(start = 6.dp))
         }
         when {
-            failed -> MixEditorFailed(trackA, trackB, analysisA, analysisB) {
-                // The failed songs' refusals are forgotten and the pair is asked again: the
-                // ready song settles at once, the failed one starts fresh at editor priority.
-                if (analysisA == null) AutoMix.forgetRefusal(trackA.uri)
-                if (analysisB == null) AutoMix.forgetRefusal(trackB.uri)
-                settled = 0
-                gaveUp = false
-                round++
+            failed -> {
+                // No analysis: the editor still opens, in Manual mode (free placement in time
+                // needs no beat grid — that is its point). The peaks alone are asked for, so
+                // the waveforms can draw; the polls keep re-reading them as they land, and a
+                // song that cannot even be decoded settles with a blank strip. The failure's
+                // reason and the retry live at the top of the body.
+                LaunchedEffect(round) { AutoMix.requestPeaks(listOf(trackA.uri, trackB.uri)) { } }
+                LaunchedEffect(round) {
+                    var n = 0
+                    while (n < 200 && (AutoMix.peaks(trackA.uri) == null || AutoMix.peaks(trackB.uri) == null)) {
+                        delay(300); polls++; n++
+                    }
+                }
+                MixEditorBody(
+                    navController, playlistKey, idA, idB, trackA, trackB,
+                    analysisA, analysisB, peaksA ?: FloatArray(0), peaksB ?: FloatArray(0), existing,
+                    forcedManual = true, failureNote = true,
+                    onRetry = {
+                        // The failed songs' refusals are forgotten and the pair is asked
+                        // again: the ready song settles at once, the failed one starts fresh
+                        // at editor priority.
+                        if (analysisA == null) AutoMix.forgetRefusal(trackA.uri)
+                        if (analysisB == null) AutoMix.forgetRefusal(trackB.uri)
+                        settled = 0
+                        gaveUp = false
+                        round++
+                    },
+                )
             }
             !ready -> {
                 // The percentage is the work's own truth (the decoder's position, the
@@ -204,35 +226,14 @@ internal fun mixFailureCopy(reason: AutoMix.Reason?, detail: AutoMix.RefusalDeta
     else -> MixFailureCopy.Generic
 }
 
-/** A song of the pair could not be analysed: said plainly, with the engine's own reason, and a way to try again. */
-@Composable
-private fun MixEditorFailed(trackA: LocalTrack, trackB: LocalTrack, analysisA: TrackAnalysis?, analysisB: TrackAnalysis?, onRetry: () -> Unit) {
-    val bad = if (analysisA == null) trackA else trackB
-    val copy = mixFailureCopy(AutoMix.missing(bad.uri), AutoMix.missingDetail(bad.uri))
-    Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center) {
-        Text(stringResource(R.string.mix_couldnt_title), color = Immersive.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text(
-            stringResource(
-                when (copy) {
-                    MixFailureCopy.MobileData -> R.string.mix_couldnt_mobile_data
-                    MixFailureCopy.Stalled -> R.string.mix_couldnt_stalled
-                    MixFailureCopy.TooLong -> R.string.mix_couldnt_too_long
-                    MixFailureCopy.NoStream -> R.string.mix_couldnt_no_stream
-                    MixFailureCopy.SourceError -> R.string.mix_couldnt_source
-                    MixFailureCopy.Generic -> R.string.mix_couldnt_body
-                },
-                bad.title,
-            ),
-            color = Immersive.TextSecondary, fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp),
-        )
-        Spacer(Modifier.height(20.dp))
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.clip(RoundedCornerShape(50)).background(Immersive.Accent)
-                .pressable(0.95f) { onRetry() }
-                .padding(horizontal = 22.dp, vertical = 12.dp),
-        ) { Text(stringResource(R.string.mix_retry), color = Immersive.Page, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
-    }
+/** The string a failure [copy] is worded with (the song's title is its argument). */
+internal fun mixFailureRes(copy: MixFailureCopy): Int = when (copy) {
+    MixFailureCopy.MobileData -> R.string.mix_couldnt_mobile_data
+    MixFailureCopy.Stalled -> R.string.mix_couldnt_stalled
+    MixFailureCopy.TooLong -> R.string.mix_couldnt_too_long
+    MixFailureCopy.NoStream -> R.string.mix_couldnt_no_stream
+    MixFailureCopy.SourceError -> R.string.mix_couldnt_source
+    MixFailureCopy.Generic -> R.string.mix_couldnt_body
 }
 
 @Composable
@@ -240,13 +241,25 @@ private fun MixEditorBody(
     navController: NavController,
     playlistKey: String, idA: String, idB: String,
     trackA: LocalTrack, trackB: LocalTrack,
-    ra: TrackAnalysis, rb: TrackAnalysis,
+    ra: TrackAnalysis?, rb: TrackAnalysis?,
     peaksA: FloatArray, peaksB: FloatArray,
     existing: MixEdit?,
+    forcedManual: Boolean = false,
+    failureNote: Boolean = false,
+    onRetry: (() -> Unit)? = null,
 ) {
     val settings = remember { AutoMix.settings() }
-    val barSecA = ra.tail?.let { 4 * it.period } ?: if (ra.bpm > 0) 240.0 / ra.bpm else 2.0
-    val autoPlan = remember(ra, rb) { MixPlanner.planBounded(ra, rb, AutoMix.settings()) }
+    // Each song's length on the timeline the editor draws: the analysis's when there is one,
+    // else the track's own. A length of 0 means unknown (the plan builder then leaves that
+    // side unclamped, and the waveform draws nothing to drag on).
+    val durationA = ra?.duration ?: (trackA.durationMs / 1000.0).takeIf { it > 0 } ?: 0.0
+    val durationB = rb?.duration ?: (trackB.durationMs / 1000.0).takeIf { it > 0 } ?: 0.0
+    val planDurA = if (durationA > 0) durationA else Double.POSITIVE_INFINITY
+    val planDurB = if (durationB > 0) durationB else Double.POSITIVE_INFINITY
+    val barSecA = ra?.tail?.let { 4 * it.period } ?: if (ra != null && ra.bpm > 0) 240.0 / ra.bpm else 2.0
+    val autoPlan = remember(ra, rb) {
+        if (ra != null && rb != null) MixPlanner.planBounded(ra, rb, AutoMix.settings()) else null
+    }
 
     var style by remember { mutableStateOf(existing?.style ?: autoPlan?.style ?: MixPlan.Style.FADE) }
     var bars by remember {
@@ -257,52 +270,218 @@ private fun MixEditorBody(
         })
     }
     var offset by remember {
-        mutableIntStateOf(mixInitialOffset(existing, autoPlan?.endA, ra.contentEnd, barSecA))
+        mutableIntStateOf(mixInitialOffset(existing, autoPlan?.endA, ra?.contentEnd ?: durationA, barSecA))
     }
     var eq by remember { mutableStateOf(existing?.eq ?: AutoMix.djEq) }
 
-    // The placement is one state however it is set: the stepper below and a drag across the
-    // outgoing waveform both write [offset], and everything drawn (the window, the fade
-    // curve, the summary) reads it back. [dragShift] is a drag's grip: how far the finger
-    // sits from the window's end, kept for the whole drag so the window follows the finger
-    // by the point it was taken hold of.
-    var dragShift by remember { mutableStateOf(0.0) }
+    // The two modes: Helper places on the bar grid (it needs both analyses), Manual places
+    // freely in seconds and needs nothing but the songs' lengths. The style and the EQ are
+    // one choice across both; each mode keeps its own placement state.
+    val helperReady = ra != null && rb != null
+    var manual by remember { mutableStateOf(existing?.manual == true || forcedManual) }
+    val seed = remember {
+        when {
+            existing?.manual == true -> Triple(existing.startA, existing.endA, existing.entryB)
+            autoPlan != null -> manualSeedFromPlan(autoPlan.exitA, autoPlan.endA, autoPlan.entryB, durationA, durationB)
+            else -> manualDefaultWindow(durationA, durationB)
+        }
+    }
+    var mStart by remember { mutableDoubleStateOf(seed.first) }
+    var mEnd by remember { mutableDoubleStateOf(seed.second) }
+    var mEntry by remember { mutableDoubleStateOf(seed.third) }
+
+    // The placement is one state however it is set: the steppers below and the drags across
+    // the waveforms write the same fields, and everything drawn (both windows, the fade
+    // curve, the readout) reads them back in the same frame. [dragShift] is a drag's grip:
+    // how far the finger sits from the edge or window it took hold of, kept for the whole
+    // drag so what was grabbed follows the finger by that point.
+    var dragZone by remember { mutableStateOf<MixDragZone?>(null) }
+    var dragShift by remember { mutableDoubleStateOf(0.0) }
+    var entryShift by remember { mutableDoubleStateOf(0.0) }
 
     val outcome = remember(style, bars, offset, eq, ra, rb) {
-        MixPlanner.planCustomDiagnosed(ra, rb, style, bars, offset, eq, ra.contentStart, settings)
+        if (ra != null && rb != null)
+            MixPlanner.planCustomDiagnosed(ra, rb, style, bars, offset, eq, ra.contentStart, settings)
+        else null
     }
-    val plan = outcome.plan
+    val manualPlan = remember(style, mStart, mEnd, mEntry, eq, planDurA, planDurB) {
+        MixPlanner.planManual(style, mStart, mEnd, mEntry, eq, planDurA, planDurB, earliest = 0.0)
+    }
+    val plan = if (manual) manualPlan else outcome?.plan
     // A style is offered when it can be honoured at a middling window; the chosen window's own
     // fit is the plan above (and the note under the controls when it does not fit). The probe
     // is the diagnosed path, so a style that is not offered carries the planner's own reason.
+    // In Manual every style is offered: the style only picks the curve the window runs.
     val diagnoses = remember(ra, rb) {
-        MixPlan.Style.entries.associateWith { s ->
+        if (ra != null && rb != null) MixPlan.Style.entries.associateWith { s ->
             MixPlanner.planCustomDiagnosed(ra, rb, s, 8, 0, eq, ra.contentStart, settings)
-        }
+        } else emptyMap()
     }
-    val feasible = diagnoses.mapValues { it.value.plan != null }
+    val feasible = if (manual || !helperReady) MixPlan.Style.entries.associateWith { true }
+        else diagnoses.mapValues { it.value.plan != null }
+
+    // The windows as drawn: the plan's own when there is one; in Manual the dragged window
+    // itself (so the drag stays visible even at a placement no plan can honour yet); in
+    // Helper the placement's bars, so a drag whose plan refuses still shows where it sits.
+    val windowA: Pair<Double, Double>? = plan?.let { it.exitA to it.endA }
+        ?: if (manual) (mStart to mEnd)
+        else if (ra != null && ra.bars > 0)
+            (MixPlacement.startTimeFor(ra, bars, offset) to MixPlacement.endTimeForOffset(ra, offset))
+        else null
+    val windowB: Pair<Double, Double>? = if (manual)
+        plan?.let { it.entryB to (it.entryB + it.length) }
+            ?: (mEntry to if (durationB > 0) minOf(mEntry + (mEnd - mStart), durationB) else mEntry + (mEnd - mStart))
+    else plan?.let { it.entryB to (it.entryB + it.length * it.speedB) }
+    // The crop drags (both handles and the window's middle) run wherever a bar grid exists;
+    // without one the outgoing waveform keeps the original end drag (below).
+    val cropA = manual || (ra != null && ra.bars > 0)
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = Immersive.Gutter, vertical = 8.dp)) {
         Text(stringResource(R.string.mix_intro), color = Immersive.TextSecondary, fontSize = 13.sp)
+        if (failureNote) {
+            // Why there is no analysis, in the engine's own terms, and the way to ask again.
+            val bad = if (ra == null) trackA else trackB
+            val copy = mixFailureCopy(AutoMix.missing(bad.uri), AutoMix.missingDetail(bad.uri))
+            Text(
+                stringResource(mixFailureRes(copy), bad.title),
+                color = Immersive.TextSecondary, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp),
+            )
+            if (onRetry != null) {
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.clip(RoundedCornerShape(50)).background(Immersive.Raised)
+                        .pressable(0.95f) { onRetry() }
+                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                ) { Text(stringResource(R.string.mix_retry), color = Immersive.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
         Spacer(Modifier.height(14.dp))
-        SongHeader(trackA.title, trackA.artist, ra)
+        // The mode toggle: Helper places on the beat (greyed without both analyses), Manual
+        // places freely in time. Switching seeds the incoming mode from the outgoing one's
+        // placement, so the window itself never jumps.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ModeChip(stringResource(R.string.mix_mode_helper), chosen = !manual, enabled = helperReady) {
+                if (manual && ra != null) {
+                    val snapped = helperPlacementForManual(ra, mStart, mEnd)
+                    bars = snapped.first
+                    offset = snapped.second
+                }
+                if (manual) manual = false
+            }
+            ModeChip(stringResource(R.string.mix_mode_manual), chosen = manual, enabled = true) {
+                if (!manual) {
+                    val p = outcome?.plan ?: autoPlan
+                    if (p != null) {
+                        val s = manualSeedFromPlan(p.exitA, p.endA, p.entryB, durationA, durationB)
+                        mStart = s.first; mEnd = s.second; mEntry = s.third
+                    }
+                    manual = true
+                }
+            }
+        }
+        if (!helperReady) {
+            Text(stringResource(R.string.mix_no_grid_note), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp))
+        } else if (manual) {
+            Text(stringResource(R.string.mix_manual_note), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp))
+        }
+        Spacer(Modifier.height(14.dp))
+        SongHeader(trackA.title, trackA.artist, ra, durationA)
         Spacer(Modifier.height(8.dp))
         Waveform(
-            peaksA, ra.duration, plan?.let { it.exitA to it.endA }, fadePlan = plan,
-            onDragStart = { frac ->
-                dragShift = (plan?.endA ?: MixPlacement.endTimeForOffset(ra, offset)) - frac * ra.duration
-            },
-            onDragTo = { frac ->
-                val next = MixPlacement.offsetForEndTime(ra, frac * ra.duration + dragShift)
+            peaksA, durationA, windowA, fadePlan = plan,
+            crop = cropA && windowA != null,
+            onCropDragStart = if (cropA) ({ zone, frac ->
+                dragZone = zone
+                val t = frac * durationA
+                dragShift = when (zone) {
+                    MixDragZone.StartHandle, MixDragZone.Middle -> (windowA?.first ?: 0.0) - t
+                    MixDragZone.EndHandle -> (windowA?.second ?: 0.0) - t
+                    MixDragZone.Free -> (if (manual) windowA?.first ?: 0.0 else windowA?.second ?: 0.0) - t
+                }
+            }) else null,
+            onCropDragTo = if (cropA) ({ frac ->
+                val t = frac * durationA + dragShift
+                if (manual) {
+                    val r = when (dragZone) {
+                        MixDragZone.StartHandle -> manualWindowStartDragged(mStart, mEnd, t)
+                        MixDragZone.EndHandle -> manualWindowEndDragged(mStart, mEnd, t, durationA)
+                        else -> manualWindowMoved(mStart, mEnd, t, durationA)
+                    }
+                    mStart = r.first; mEnd = r.second
+                } else if (ra != null) {
+                    when (dragZone) {
+                        MixDragZone.StartHandle, MixDragZone.Middle -> {
+                            if (style == MixPlan.Style.CUT) {
+                                // A cut's window is its two beats: its start edge and its
+                                // middle slide the whole cut, like its end does.
+                                val len = windowA?.let { it.second - it.first } ?: 0.0
+                                val next = MixPlacement.offsetForEndTime(ra, t + len)
+                                if (next != offset) offset = next
+                            } else if (dragZone == MixDragZone.StartHandle) {
+                                val r = MixPlacement.placementForStartTime(ra, offset, t)
+                                if (r.first != bars) bars = r.first
+                                if (r.second != offset) offset = r.second
+                            } else {
+                                val next = MixPlacement.offsetForWindowStart(ra, bars, t)
+                                if (next != offset) offset = next
+                            }
+                        }
+                        else -> {
+                            val next = MixPlacement.offsetForEndTime(ra, t)
+                            if (next != offset) offset = next
+                        }
+                    }
+                }
+            }) else null,
+            onDragStart = if (!cropA && ra != null) ({ frac ->
+                dragShift = (plan?.endA ?: MixPlacement.endTimeForOffset(ra, offset)) - frac * durationA
+            }) else null,
+            onDragTo = if (!cropA && ra != null) ({ frac ->
+                val next = MixPlacement.offsetForEndTime(ra, frac * durationA + dragShift)
                 if (next != offset) offset = next
-            },
+            }) else null,
         )
         Spacer(Modifier.height(6.dp))
-        Text(stringResource(R.string.mix_drag_hint), color = Immersive.TextSecondary, fontSize = 12.sp)
+        // The readout: where the window sits, in times and bars (Helper) or seconds
+        // (Manual) — it follows every drag, so the placement can be aimed, not guessed.
+        if (manual) {
+            Text(
+                stringResource(R.string.mix_readout_seconds, mixTimeText(mStart), mixTimeText(mEnd), mixLengthText(mEnd - mStart)),
+                color = Immersive.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(stringResource(R.string.mix_drag_hint_manual), color = Immersive.TextSecondary, fontSize = 12.sp)
+        } else {
+            if (windowA != null) {
+                Text(
+                    stringResource(R.string.mix_readout_bars, mixTimeText(windowA.first), mixTimeText(windowA.second), bars),
+                    color = Immersive.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(2.dp))
+            }
+            Text(stringResource(R.string.mix_drag_hint), color = Immersive.TextSecondary, fontSize = 12.sp)
+        }
         Spacer(Modifier.height(14.dp))
-        Waveform(peaksB, rb.duration, plan?.let { it.entryB to (it.entryB + it.length * it.speedB) }, fadePlan = null)
+        Waveform(
+            peaksB, durationB, windowB, fadePlan = null,
+            entryMarkerSec = if (manual) mEntry else null,
+            onMarkerDragStart = if (manual) ({ frac -> entryShift = mEntry - frac * durationB }) else null,
+            onMarkerDragTo = if (manual) ({ frac ->
+                mEntry = manualEntryDragged(mEntry, frac * durationB + entryShift, durationB)
+            }) else null,
+        )
+        if (manual) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                stringResource(R.string.mix_entry_readout, mixTimeText(mEntry)),
+                color = Immersive.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            )
+        }
         Spacer(Modifier.height(8.dp))
-        SongHeader(trackB.title, trackB.artist, rb)
+        SongHeader(trackB.title, trackB.artist, rb, durationB)
 
         Spacer(Modifier.height(22.dp))
         // Style.
@@ -327,44 +506,78 @@ private fun MixEditorBody(
                 }
             }
         }
-        // What the chosen style does, in one plain line; it follows the selection.
-        Text(
-            stringResource(mixStyleCaptionRes(style)),
-            color = Immersive.TextSecondary, fontSize = 12.sp,
-            modifier = Modifier.padding(top = 8.dp),
-        )
-        // Why a style is not offered, in the planner's own terms — only for the styles that
-        // are greyed out, and nothing at all when every style is on the table.
-        for (s in MixPlan.Style.entries) {
-            val refusal = diagnoses.getValue(s).refusal ?: continue
+        if (!manual) {
+            // What the chosen style does, in one plain line; it follows the selection.
             Text(
-                mixRefusalText(s, refusal),
+                stringResource(mixStyleCaptionRes(style)),
                 color = Immersive.TextSecondary, fontSize = 12.sp,
-                modifier = Modifier.padding(top = 6.dp),
+                modifier = Modifier.padding(top = 8.dp),
             )
+            // Why a style is not offered, in the planner's own terms — only for the styles
+            // that are greyed out, and nothing at all when every style is on the table.
+            for (s in MixPlan.Style.entries) {
+                val refusal = diagnoses[s]?.refusal ?: continue
+                Text(
+                    mixRefusalText(s, refusal),
+                    color = Immersive.TextSecondary, fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
         }
         Spacer(Modifier.height(18.dp))
-        // The window's length in bars (a cut's length is its two beats).
-        Stepper(
-            label = stringResource(R.string.mix_bars, bars),
-            enabled = style != MixPlan.Style.CUT,
-            onMinus = { bars = (bars - 1).coerceAtLeast(4) },
-            onPlus = { bars = (bars + 1).coerceAtMost(32) },
-        )
-        if (style == MixPlan.Style.CUT) Text(stringResource(R.string.mix_cut_note), color = Immersive.TextSecondary, fontSize = 12.sp,
-            modifier = Modifier.padding(top = 4.dp))
-        else Text(stringResource(R.string.mix_caption_bars), color = Immersive.TextSecondary, fontSize = 12.sp,
-            modifier = Modifier.padding(top = 4.dp))
-        Spacer(Modifier.height(10.dp))
-        // Where the window ends: the stepper steps how early it ends (0: at the song's end).
-        Stepper(
-            label = if (offset == 0) stringResource(R.string.mix_ends_at_end) else stringResource(R.string.mix_ends_early, offset),
-            enabled = true,
-            onMinus = { offset = (offset - 1).coerceAtLeast(0) },
-            onPlus = { offset = (offset + 1).coerceAtMost(16) },
-        )
-        Text(stringResource(R.string.mix_caption_ends), color = Immersive.TextSecondary, fontSize = 12.sp,
-            modifier = Modifier.padding(top = 4.dp))
+        if (!manual) {
+            // The window's length in bars (a cut's length is its two beats).
+            Stepper(
+                label = stringResource(R.string.mix_bars, bars),
+                enabled = style != MixPlan.Style.CUT,
+                onMinus = { bars = (bars - 1).coerceAtLeast(4) },
+                onPlus = { bars = (bars + 1).coerceAtMost(32) },
+            )
+            if (style == MixPlan.Style.CUT) Text(stringResource(R.string.mix_cut_note), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+            else Text(stringResource(R.string.mix_caption_bars), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(10.dp))
+            // Where the window ends: the stepper steps how early it ends (0: at the song's end).
+            Stepper(
+                label = if (offset == 0) stringResource(R.string.mix_ends_at_end) else stringResource(R.string.mix_ends_early, offset),
+                enabled = true,
+                onMinus = { offset = (offset - 1).coerceAtLeast(0) },
+                onPlus = { offset = (offset + 1).coerceAtMost(16) },
+            )
+            Text(stringResource(R.string.mix_caption_ends), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+        } else {
+            // The same three placements as the drags, stepped in seconds: the window's
+            // length (its start planted), where it ends (the whole window slides), and
+            // where the next song starts.
+            Stepper(
+                label = stringResource(R.string.mix_length_seconds, mixLengthText(mEnd - mStart)),
+                enabled = true,
+                onMinus = { val r = manualWindowEndDragged(mStart, mEnd, mEnd - 1, durationA); mStart = r.first; mEnd = r.second },
+                onPlus = { val r = manualWindowEndDragged(mStart, mEnd, mEnd + 1, durationA); mStart = r.first; mEnd = r.second },
+            )
+            Text(stringResource(R.string.mix_caption_length_manual), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(10.dp))
+            Stepper(
+                label = stringResource(R.string.mix_ends_at_time, mixTimeText(mEnd)),
+                enabled = true,
+                onMinus = { val r = manualWindowMoved(mStart, mEnd, mStart - 1, durationA); mStart = r.first; mEnd = r.second },
+                onPlus = { val r = manualWindowMoved(mStart, mEnd, mStart + 1, durationA); mStart = r.first; mEnd = r.second },
+            )
+            Text(stringResource(R.string.mix_caption_ends_manual), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(10.dp))
+            Stepper(
+                label = stringResource(R.string.mix_entry_stepper, mixTimeText(mEntry)),
+                enabled = true,
+                onMinus = { mEntry = manualEntryDragged(mEntry, mEntry - 1, durationB) },
+                onPlus = { mEntry = manualEntryDragged(mEntry, mEntry + 1, durationB) },
+            )
+            Text(stringResource(R.string.mix_caption_entry), color = Immersive.TextSecondary, fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp))
+        }
         Spacer(Modifier.height(14.dp))
         // The DJ EQ for this pair.
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -374,14 +587,19 @@ private fun MixEditorBody(
         Text(stringResource(R.string.mix_caption_eq), color = Immersive.TextSecondary, fontSize = 12.sp,
             modifier = Modifier.padding(top = 4.dp))
         if (plan == null) {
-            // The chosen window does not fit: the planner's own reason for these settings
-            // when it gave one (on this path it always does), the general line otherwise.
-            val refusal = outcome.refusal
-            Text(
-                if (refusal != null) mixRefusalText(style, refusal) else stringResource(R.string.mix_no_fit),
-                color = Immersive.TextSecondary, fontSize = 13.sp,
-                modifier = Modifier.padding(top = 10.dp),
-            )
+            if (manual) {
+                Text(stringResource(R.string.mix_manual_no_fit), color = Immersive.TextSecondary, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp))
+            } else {
+                // The chosen window does not fit: the planner's own reason for these settings
+                // when it gave one (on this path it always does), the general line otherwise.
+                val refusal = outcome?.refusal
+                Text(
+                    if (refusal != null) mixRefusalText(style, refusal) else stringResource(R.string.mix_no_fit),
+                    color = Immersive.TextSecondary, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
         } else {
             Text(plan.note, color = Immersive.TextTertiary, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
         }
@@ -405,7 +623,10 @@ private fun MixEditorBody(
                     .alpha(if (plan != null && AutoMix.on) 1f else 0.4f)
                     .pressable(0.95f, enabled = plan != null && AutoMix.on) {
                         val p = plan ?: return@pressable
-                        val startMs = (max(ra.contentStart, p.exitA - 2 * barSecA) * 1000).toLong()
+                        // A few bars before the window when there is an analysis to count
+                        // them by, a few seconds otherwise: just the transition is heard.
+                        val lead = if (ra != null) 2 * barSecA else 4.0
+                        val startMs = (max(ra?.contentStart ?: 0.0, p.exitA - lead) * 1000).toLong()
                         LocalPlayer.previewTransition(trackA, trackB, p, startMs)
                     }
                     .padding(horizontal = 22.dp, vertical = 12.dp),
@@ -415,7 +636,9 @@ private fun MixEditorBody(
                 modifier = Modifier.clip(RoundedCornerShape(50)).background(Immersive.Accent)
                     .alpha(if (plan != null) 1f else 0.4f)
                     .pressable(0.95f, enabled = plan != null) {
-                        MixEdits.set(playlistKey, idA, idB, MixEdit(style, bars, offset, eq))
+                        MixEdits.set(playlistKey, idA, idB, if (manual)
+                            MixEdit(style, bars, offset, eq, manual = true, startA = mStart, endA = mEnd, entryB = mEntry)
+                        else MixEdit(style, bars, offset, eq))
                         navController.navigateUp()
                     }
                     .padding(horizontal = 22.dp, vertical = 12.dp),
@@ -438,18 +661,142 @@ private fun MixEditorBody(
     }
 }
 
-/** A song's name, artist, and what the analysis says: BPM, Camelot key, duration. */
+/**
+ * A song's name and artist, and what the analysis says (BPM, Camelot key, duration) — or,
+ * for a song with no analysis (Manual mode's home ground), just its length.
+ */
 @Composable
-private fun SongHeader(title: String, artist: String, a: TrackAnalysis) {
-    val camelot = if (a.key >= 0) MixPlanner.camelot(a.key).let { (n, major) -> "$n${if (major) "B" else "A"}" } else "—"
-    val bpm = if (a.steady || a.bpm == a.bpm.roundToInt().toDouble()) "${a.bpm.roundToInt()}" else String.format("%.1f", a.bpm)
-    val duration = "${(a.duration / 60).toInt()}:${String.format("%02d", (a.duration % 60).toInt())}"
+private fun SongHeader(title: String, artist: String, a: TrackAnalysis?, durationSec: Double) {
     Column {
         Text(title, color = Immersive.Text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         if (artist.isNotBlank()) Text(artist, color = Immersive.TextSecondary, fontSize = 13.sp, maxLines = 1)
-        Text(stringResource(R.string.mix_header_stats, bpm, camelot, duration), color = Immersive.Accent, fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 3.dp))
+        if (a != null) {
+            val camelot = if (a.key >= 0) MixPlanner.camelot(a.key).let { (n, major) -> "$n${if (major) "B" else "A"}" } else "—"
+            val bpm = if (a.steady || a.bpm == a.bpm.roundToInt().toDouble()) "${a.bpm.roundToInt()}" else String.format("%.1f", a.bpm)
+            val duration = "${(a.duration / 60).toInt()}:${String.format("%02d", (a.duration % 60).toInt())}"
+            Text(stringResource(R.string.mix_header_stats, bpm, camelot, duration), color = Immersive.Accent, fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 3.dp))
+        } else if (durationSec > 0) {
+            Text(mixTimeText(durationSec), color = Immersive.Accent, fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 3.dp))
+        }
     }
+}
+
+/** One side of the Helper/Manual toggle: a pill, filled for the mode in hand. */
+@Composable
+private fun ModeChip(label: String, chosen: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier.clip(RoundedCornerShape(50))
+            .background(if (chosen) Immersive.Accent else Immersive.Raised)
+            .alpha(if (enabled) 1f else 0.35f)
+            .pressable(0.95f, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 9.dp),
+    ) {
+        Text(label, color = if (chosen) Immersive.Page else Immersive.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Which part of the blend window a drag took hold of, decided once at the drag's start. */
+internal enum class MixDragZone { StartHandle, EndHandle, Middle, Free }
+
+/**
+ * The zone a touch at [frac] (a share of the song) belongs to, for a window spanning
+ * [windowStartFrac]..[windowEndFrac] whose handles claim [handleHalfFrac] either side of
+ * their edges: the nearer handle when both claim the touch, the window's middle between
+ * them, and Free outside — the original drag, which follows the window's end.
+ */
+internal fun mixDragZone(frac: Float, windowStartFrac: Float, windowEndFrac: Float, handleHalfFrac: Float): MixDragZone {
+    val dS = kotlin.math.abs(frac - windowStartFrac)
+    val dE = kotlin.math.abs(frac - windowEndFrac)
+    return when {
+        dS <= handleHalfFrac && dS <= dE -> MixDragZone.StartHandle
+        dE <= handleHalfFrac -> MixDragZone.EndHandle
+        frac > windowStartFrac && frac < windowEndFrac -> MixDragZone.Middle
+        else -> MixDragZone.Free
+    }
+}
+
+/** A time as the editor prints it: m:ss (0:04, 1:23, 12:05). */
+internal fun mixTimeText(seconds: Double): String {
+    val total = seconds.coerceAtLeast(0.0).toInt()
+    return "${total / 60}:${String.format("%02d", total % 60)}"
+}
+
+/** A window length as the editor prints it in Manual: whole seconds plain, else one decimal. */
+internal fun mixLengthText(seconds: Double): String =
+    if (seconds == seconds.roundToInt().toDouble()) "${seconds.roundToInt()} s" else String.format("%.1f s", seconds)
+
+/**
+ * A Manual slide of the whole window to [targetStart]: the length is preserved and the
+ * window clamps inside the song (never partly off either edge). A [durationA] of 0 or less
+ * (or not finite) means the song's length is unknown: only the start clamps, at zero.
+ */
+internal fun manualWindowMoved(startA: Double, endA: Double, targetStart: Double, durationA: Double): Pair<Double, Double> {
+    val len = endA - startA
+    val maxStart = if (durationA.isFinite() && durationA > 0) max(0.0, durationA - len) else Double.POSITIVE_INFINITY
+    val s = targetStart.coerceIn(0.0, maxStart)
+    return s to s + len
+}
+
+/** A Manual drag of the window's start edge: the end stays planted, the length never below the floor. */
+internal fun manualWindowStartDragged(startA: Double, endA: Double, targetStart: Double): Pair<Double, Double> {
+    val s = targetStart.coerceIn(0.0, max(0.0, endA - MixPlacement.MANUAL_MIN_SECONDS))
+    return s to endA
+}
+
+/** A Manual drag of the window's end edge: the start stays planted, clamped at the song's end and the floor. */
+internal fun manualWindowEndDragged(startA: Double, endA: Double, targetEnd: Double, durationA: Double): Pair<Double, Double> {
+    val cap = if (durationA.isFinite() && durationA > 0) durationA else Double.POSITIVE_INFINITY
+    if (cap < startA + MixPlacement.MANUAL_MIN_SECONDS) return startA to max(startA, cap)
+    return startA to targetEnd.coerceIn(startA + MixPlacement.MANUAL_MIN_SECONDS, cap)
+}
+
+/** A Manual drag of B's entry marker: clamped inside B, leaving room for the shortest window. */
+internal fun manualEntryDragged(entryB: Double, target: Double, durationB: Double): Double {
+    val cap = if (durationB.isFinite() && durationB > 0) max(0.0, durationB - MixPlacement.MANUAL_MIN_SECONDS) else Double.POSITIVE_INFINITY
+    return target.coerceIn(0.0, cap)
+}
+
+/**
+ * Helper → Manual: the manual window seeded from a plan's actual times, clamped inside the
+ * songs, so the window the listener sees does not jump when the mode flips.
+ */
+internal fun manualSeedFromPlan(exitA: Double, endA: Double, entryB: Double, durationA: Double, durationB: Double): Triple<Double, Double, Double> {
+    var s = exitA.coerceAtLeast(0.0)
+    var e = endA.coerceAtLeast(s)
+    if (durationA.isFinite() && durationA > 0) {
+        e = e.coerceAtMost(durationA)
+        s = s.coerceAtMost(e)
+    }
+    if (e - s < MixPlacement.MANUAL_MIN_SECONDS) {
+        e = s + MixPlacement.MANUAL_MIN_SECONDS
+        if (durationA.isFinite() && durationA > 0 && e > durationA) {
+            e = durationA
+            s = max(0.0, e - MixPlacement.MANUAL_MIN_SECONDS)
+        }
+    }
+    return Triple(s, e, manualEntryDragged(entryB, entryB, durationB))
+}
+
+/** The manual window when nothing else names one: the song's last eight seconds (or all of a shorter song), B from its start. */
+internal fun manualDefaultWindow(durationA: Double, durationB: Double): Triple<Double, Double, Double> {
+    val known = durationA.isFinite() && durationA > 0
+    val len = if (known) minOf(8.0, durationA) else 8.0
+    val end = if (known) durationA else len
+    return Triple(end - len, end, 0.0)
+}
+
+/**
+ * Manual → Helper: the (bars, offset) placement nearest the manual window — its end through
+ * the end drag's own derivation, its start through the start handle's, so the snapped window
+ * is the bar placement the two handles would have made of it.
+ */
+internal fun helperPlacementForManual(a: TrackAnalysis, startA: Double, endA: Double): Pair<Int, Int> {
+    val offset = MixPlacement.offsetForEndTime(a, endA)
+    val bars = MixPlacement.placementForStartTime(a, offset, startA).first
+    return bars to offset
 }
 
 /**
@@ -522,41 +869,91 @@ private fun mixRefusalText(style: MixPlan.Style, refusal: MixPlanner.CustomRefus
 /**
  * One song's waveform: its peaks, the transition [window] (seconds, of [durationSec])
  * highlighted, and — for the outgoing song — the plan's own fade curve over the window.
- * With [onDragTo] the waveform is the placement drag surface: horizontal drags report the
- * finger's position as a share of the song, and the window's end carries a handle.
+ *
+ * Three drag surfaces, by which callbacks are given: the original end drag ([onDragTo]:
+ * horizontal drags report the finger's position as a share of the song, and the window's end
+ * carries a handle); the crop drags ([onCropDragTo], with [crop]): the window is a video-crop
+ * trim region — fat handles on both edges, the outside dimmed — and the drag's start reports
+ * which [MixDragZone] the touch took hold of; and B's entry marker in Manual ([entryMarkerSec]
+ * with [onMarkerDragTo]): any horizontal drag moves the marker. A song with no peaks (never
+ * analysed, never decoded) still gets its strip: a quiet baseline under its window, handles
+ * and marker, so Manual placement works on it.
  */
 @Composable
 private fun Waveform(
     peaks: FloatArray, durationSec: Double, window: Pair<Double, Double>?, fadePlan: MixPlan?,
     onDragStart: ((Float) -> Unit)? = null, onDragTo: ((Float) -> Unit)? = null,
+    crop: Boolean = false,
+    onCropDragStart: ((MixDragZone, Float) -> Unit)? = null,
+    onCropDragTo: ((Float) -> Unit)? = null,
+    entryMarkerSec: Double? = null,
+    onMarkerDragStart: ((Float) -> Unit)? = null,
+    onMarkerDragTo: ((Float) -> Unit)? = null,
 ) {
     val base = Immersive.TextSecondary.copy(alpha = 0.55f)
     val accent = Immersive.Accent
     val dragStart = rememberUpdatedState(onDragStart)
     val dragTo = rememberUpdatedState(onDragTo)
-    val dragModifier = if (onDragTo != null) {
-        Modifier.pointerInput(durationSec) {
+    val cropStart = rememberUpdatedState(onCropDragStart)
+    val cropTo = rememberUpdatedState(onCropDragTo)
+    val markerStart = rememberUpdatedState(onMarkerDragStart)
+    val markerTo = rememberUpdatedState(onMarkerDragTo)
+    val dragModifier = when {
+        onCropDragTo != null -> Modifier.pointerInput(durationSec, window) {
+            detectHorizontalDragGestures(
+                onDragStart = { pos ->
+                    val f = if (size.width > 0) pos.x / size.width else 0f
+                    val zone = if (window != null && durationSec > 0) mixDragZone(
+                        f,
+                        (window.first / durationSec).toFloat(),
+                        (window.second / durationSec).toFloat(),
+                        if (size.width > 0) 14.dp.toPx() / size.width else 0f,
+                    ) else MixDragZone.Free
+                    cropStart.value?.invoke(zone, f)
+                },
+                onHorizontalDrag = { change, _ -> cropTo.value?.invoke(if (size.width > 0) change.position.x / size.width else 0f) },
+            )
+        }
+        onMarkerDragTo != null -> Modifier.pointerInput(durationSec) {
+            detectHorizontalDragGestures(
+                onDragStart = { pos -> markerStart.value?.invoke(if (size.width > 0) pos.x / size.width else 0f) },
+                onHorizontalDrag = { change, _ -> markerTo.value?.invoke(if (size.width > 0) change.position.x / size.width else 0f) },
+            )
+        }
+        onDragTo != null -> Modifier.pointerInput(durationSec) {
             detectHorizontalDragGestures(
                 onDragStart = { pos -> dragStart.value?.invoke(if (size.width > 0) pos.x / size.width else 0f) },
                 onHorizontalDrag = { change, _ -> dragTo.value?.invoke(if (size.width > 0) change.position.x / size.width else 0f) },
             )
         }
-    } else Modifier
+        else -> Modifier
+    }
     Canvas(Modifier.fillMaxWidth().height(64.dp).then(dragModifier)) {
-        if (durationSec <= 0 || peaks.isEmpty()) return@Canvas
+        if (durationSec <= 0) return@Canvas
         val w = size.width
         val h = size.height
         val mid = h / 2
         val winL = window?.let { (it.first / durationSec).toFloat() * w } ?: -1f
         val winR = window?.let { (it.second / durationSec).toFloat() * w } ?: -1f
         if (window != null) drawRect(accent.copy(alpha = 0.14f), topLeft = Offset(winL, 0f), size = Size(winR - winL, h))
-        val barW = w / peaks.size
-        for (i in peaks.indices) {
-            val x = i * barW
-            val inWin = window != null && x >= winL && x <= winR
-            val amp = peaks[i] * (h / 2 - 2)
-            drawLine(if (inWin) accent else base, Offset(x, mid - amp), Offset(x, mid + amp),
-                strokeWidth = (barW * 0.7f).coerceAtLeast(1f))
+        if (peaks.isEmpty()) {
+            // No envelope: a quiet baseline, so the window, handles and marker still have a
+            // strip to live on.
+            drawLine(base.copy(alpha = 0.35f), Offset(0f, mid), Offset(w, mid), strokeWidth = 1.dp.toPx())
+        } else {
+            val barW = w / peaks.size
+            for (i in peaks.indices) {
+                val x = i * barW
+                val inWin = window != null && x >= winL && x <= winR
+                val amp = peaks[i] * (h / 2 - 2)
+                drawLine(if (inWin) accent else base, Offset(x, mid - amp), Offset(x, mid + amp),
+                    strokeWidth = (barW * 0.7f).coerceAtLeast(1f))
+            }
+        }
+        if (crop && window != null) {
+            // The crop idiom: everything outside the window dimmed, the window itself lit.
+            drawRect(Color.Black.copy(alpha = 0.45f), topLeft = Offset(0f, 0f), size = Size(winL.coerceAtLeast(0f), h))
+            drawRect(Color.Black.copy(alpha = 0.45f), topLeft = Offset(winR, 0f), size = Size((w - winR).coerceAtLeast(0f), h))
         }
         if (fadePlan != null && window != null) {
             val path = Path()
@@ -570,7 +967,21 @@ private fun Waveform(
             }
             drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
         }
-        if (onDragTo != null && window != null) {
+        if (crop && window != null) {
+            // The two trim handles: fat accent bars on the window's edges, each with its
+            // grip marks. A bar is clamped inside the waveform, as the old end grip was:
+            // at the song's edge the window's edge IS the canvas's edge.
+            val barW2 = 11.dp.toPx()
+            val gripGap = 3.4.dp.toPx()
+            val gripLen = h * 0.34f
+            for (edgeX in listOf(winL, winR)) {
+                val cx = edgeX.coerceIn(barW2 / 2, (w - barW2 / 2).coerceAtLeast(barW2 / 2))
+                drawRoundRect(accent, topLeft = Offset(cx - barW2 / 2, 0f), size = Size(barW2, h),
+                    cornerRadius = CornerRadius(barW2 / 2, barW2 / 2))
+                drawLine(Immersive.Page, Offset(cx - gripGap / 2, mid - gripLen / 2), Offset(cx - gripGap / 2, mid + gripLen / 2), strokeWidth = 1.6.dp.toPx())
+                drawLine(Immersive.Page, Offset(cx + gripGap / 2, mid - gripLen / 2), Offset(cx + gripGap / 2, mid + gripLen / 2), strokeWidth = 1.6.dp.toPx())
+            }
+        } else if (onDragTo != null && window != null) {
             // The drag handle: the window's end edge, with a grip at its middle. The grip is
             // clamped inside the waveform: when the window ends at the song's end, its edge
             // IS the canvas's edge, and a grip centred there would be drawn half outside.
@@ -578,6 +989,20 @@ private fun Waveform(
             val hx = winR.coerceIn(grip, (w - grip).coerceAtLeast(grip))
             drawLine(accent, Offset(hx, 0f), Offset(hx, h), strokeWidth = 2.dp.toPx())
             drawCircle(accent, radius = grip, center = Offset(hx, mid))
+        }
+        if (entryMarkerSec != null) {
+            // B's entry marker (Manual): a line at the entry with a play-glyph grip — where
+            // the next song starts playing from is the listener's to place.
+            val r = 9.dp.toPx()
+            val mx = ((entryMarkerSec / durationSec).toFloat() * w).coerceIn(r, (w - r).coerceAtLeast(r))
+            drawLine(accent, Offset(mx, 0f), Offset(mx, h), strokeWidth = 2.5.dp.toPx())
+            drawCircle(accent, radius = r, center = Offset(mx, mid))
+            val tri = Path()
+            tri.moveTo(mx - 2.6.dp.toPx(), mid - 4.2.dp.toPx())
+            tri.lineTo(mx - 2.6.dp.toPx(), mid + 4.2.dp.toPx())
+            tri.lineTo(mx + 3.8.dp.toPx(), mid)
+            tri.close()
+            drawPath(tri, Immersive.Page)
         }
     }
 }
